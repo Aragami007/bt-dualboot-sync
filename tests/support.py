@@ -132,6 +132,36 @@ class FakeBlueZ:
     def is_active(self):
         return self.sb.bluez_running
 
+    def stop(self):
+        if self.sb.on_bluez_stop is not None:
+            self.sb.on_bluez_stop()
+        self.sb.bluez_running = False
+        self.sb.bluez_actions.append("stop")
+
+    def start(self):
+        self.sb.bluez_running = True
+        if self.sb.bluez_auto_enable:
+            if isinstance(self.sb.bluez_powered, dict):
+                for k in list(self.sb.bluez_powered):
+                    self.sb.bluez_powered[k] = True
+            else:
+                self.sb.bluez_powered = True
+        self.sb.bluez_actions.append("start")
+
+    def get_powered(self, adapter=None):
+        if not self.sb.bluez_running:
+            return None
+        if isinstance(self.sb.bluez_powered, dict):
+            return self.sb.bluez_powered.get(adapter, True)
+        return bool(self.sb.bluez_powered)
+
+    def set_powered(self, adapter, powered):
+        self.sb.bluez_actions.append(f"set_powered:{adapter}:{powered}")
+        if isinstance(self.sb.bluez_powered, dict):
+            self.sb.bluez_powered[adapter] = bool(powered)
+        else:
+            self.sb.bluez_powered = bool(powered)
+
     def restart(self):
         self.sb.bluez_actions.append("restart")
 
@@ -154,8 +184,13 @@ class Sandbox:
         self.pre_existing_mount = False
         self.mount_evidence_verified = True
         self.bluez_running = True
+        self.bluez_powered = True
+        self.bluez_auto_enable = False
+        self.on_bluez_stop = None
         self.boot_id = "00000000-0000-0000-0000-000000000000"
         self.installation_id = "sandbox-win-1"
+        self.lock_timeout = 0.05
+        self.lock_fn = None
         self.bluez_actions, self.mounts, self.log = [], [], []
         self.clock = 1_700_000_000
         self.windows_hive()
@@ -270,6 +305,7 @@ class Sandbox:
             boot_id=lambda: self.boot_id,
             probe=probe,
             log=self.log.append,
+            lock=self.lock_fn or (lambda sd: self.tool.exclusive_sync_lock(sd, timeout=self.lock_timeout)),
         )
         if self.volumes is not None:
             kw["discover_volumes"] = lambda: [dict(v) for v in self.volumes]

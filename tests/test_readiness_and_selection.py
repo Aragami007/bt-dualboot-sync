@@ -324,6 +324,7 @@ class PersistentPullOnlyMode(EngineTestCase):
         self.assertEqual("push", self.sb.state()["devices"][SID]["pending"]["direction"])
 
         # Subsequent boot run with Windows newer still pulls Windows -> Ubuntu
+        self.sb.bluez_running = False
         dev2 = "11:22:33:44:55:66"
         self.sb.windows_hive({DEVICE: OLD, dev2: OTHER})
         self.sb.ubuntu_record(OLD, device=dev2)

@@ -25,13 +25,16 @@ Runs automatically at every Ubuntu boot and shutdown (systemd). Manual use, as r
   bt-dualboot-sync --create     also add devices paired only in Windows to Ubuntu
   bt-dualboot-sync --no-restart don't restart bluetooth.service after changing keys
 """
-import argparse, glob, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, time
+import argparse, contextlib, errno, fcntl, glob, hashlib, json, os, re, shutil, stat, struct, subprocess, sys, tempfile, time
 from dataclasses import dataclass
 from typing import Callable
 
 BT_DIR = "/var/lib/bluetooth"
 STATE_DIR = "/var/lib/bt-dualboot-sync"
 KEEP_HIVE_BACKUPS = 5
+KEEP_LINUX_BACKUPS = 5
+LOCK_WAIT_SECONDS = 2.0
+LOCK_POLL_INTERVAL = 0.05
 PREFIX = "HKEY_LOCAL_MACHINE\\SYSTEM"
 TAG = "bt-dualboot-sync"
 STATE_VERSION = 4
@@ -43,6 +46,7 @@ EXIT_ERROR = 3
 UNSAFE_MOUNT_OPTS = frozenset({"force", "remove_hiberfile", "norecover"})
 INCOMPLETE_INTENT_STATUSES = frozenset({"in_progress", "incomplete", "writing", "unverified"})
 SID_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}/[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
+MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 KEY_RE = re.compile(r"^[0-9A-Fa-f]{32}$")
 BLE_SECTIONS = ("LongTermKey", "IdentityResolvingKey", "SlaveLongTermKey",
                 "PeripheralLongTermKey", "LocalSignatureKey", "RemoteSignatureKey")
@@ -53,8 +57,11 @@ def log(msg):
     print(f"[{TAG}] {msg}", flush=True)
 
 
-def run(cmd, check=False, **kw):
-    return subprocess.run(cmd, check=check, text=True, stdin=subprocess.DEVNULL,
+def run(cmd, check=False, input_text=None, **kw):
+    if input_text is None:
+        return subprocess.run(cmd, check=check, text=True, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+    return subprocess.run(cmd, check=check, text=True, input=input_text,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
 
 
@@ -64,8 +71,38 @@ class Bluez:
     def is_active(self):
         return run(["systemctl", "is-active", "--quiet", "bluetooth"]).returncode == 0
 
+    def stop(self):
+        res = run(["systemctl", "stop", "bluetooth"])
+        if res.returncode != 0:
+            raise RuntimeError(res.stderr.strip() or f"systemctl stop bluetooth exited {res.returncode}")
+
+    def start(self):
+        res = run(["systemctl", "start", "bluetooth"])
+        if res.returncode != 0:
+            raise RuntimeError(res.stderr.strip() or f"systemctl start bluetooth exited {res.returncode}")
+
+    def get_powered(self, adapter=None):
+        cmd = ["bluetoothctl", "show"] + ([adapter] if adapter else [])
+        res = run(cmd)
+        if res.returncode != 0:
+            return None
+        m = re.search(r"^\s*Powered:\s*(yes|no)\b", res.stdout, re.M | re.I)
+        if not m:
+            return None
+        return m.group(1).lower() == "yes"
+
+    def set_powered(self, adapter, powered):
+        state = "on" if powered else "off"
+        if adapter:
+            res = run(["bluetoothctl"], input_text=f"select {adapter}\npower {state}\nquit\n")
+        else:
+            res = run(["bluetoothctl", "power", state])
+        if res.returncode != 0:
+            raise RuntimeError(res.stderr.strip() or f"bluetoothctl power {state} exited {res.returncode}")
+
     def restart(self):
-        run(["systemctl", "restart", "bluetooth"])
+        self.stop()
+        self.start()
 
 
 def boot_id():
@@ -85,9 +122,10 @@ class Env:
     bt_dir/state_dir: Ubuntu pairing store and the tool's own state/backup store.
     run:     executes the registry tool (and other helper commands).
     mount:   mount(device, write) -> context manager exposing .hive and .writable.
-    bluez:   object with is_active() and restart().
+    bluez:   object with is_active(), stop(), start(), get_powered(), set_powered(), restart().
     now:     seconds since the epoch.   boot_id: kernel boot identifier.
     probe:   connection probe (adapter, device).   log: receives each message line.
+    lock:    context manager factory lock(state_dir) for exclusive sync locking.
     """
     bt_dir: str
     state_dir: str
@@ -99,6 +137,7 @@ class Env:
     probe: Callable
     log: Callable
     discover_volumes: Callable = None
+    lock: Callable = None
 
     @property
     def state_file(self):
@@ -116,7 +155,7 @@ class Env:
 def real_env():
     return Env(bt_dir=BT_DIR, state_dir=STATE_DIR, run=run, mount=WindowsMount, bluez=Bluez(),
                now=time.time, boot_id=boot_id, probe=no_probe, log=log,
-               discover_volumes=discover_volumes)
+               discover_volumes=discover_volumes, lock=exclusive_sync_lock)
 
 
 def mac_colon(raw):
@@ -504,7 +543,8 @@ def hive_is_clean(path):
     return s1 == s2
 
 
-def push_to_windows(env, wm, cs, updates, dry_run, safety_ok=True, safety_reasons=()):
+def push_to_windows(env, wm, cs, updates, dry_run, safety_ok=True, safety_reasons=(),
+                    protected_backups=()):
     """updates: list of (adapter, device, key). Returns True on verified success."""
     if not safety_ok:
         for reason in safety_reasons:
@@ -544,9 +584,7 @@ def push_to_windows(env, wm, cs, updates, dry_run, safety_ok=True, safety_reason
         bk = os.path.join(env.backup_dir, "SYSTEM-" + stamp(env))
         shutil.copy2(wm.hive, bk)
         os.chmod(bk, 0o600)
-        old = sorted(glob.glob(os.path.join(env.backup_dir, "SYSTEM-*")))
-        for o in old[:-KEEP_HIVE_BACKUPS]:
-            os.remove(o)
+        _prune_hive_backups(env.backup_dir, protected_backups)
         tmp_dst = wm.hive + ".btsync-new"
         shutil.copyfile(work, tmp_dst)
         os.replace(tmp_dst, wm.hive)
@@ -564,39 +602,217 @@ def linux_info_path(env, adapter, dev):
     return os.path.join(env.bt_dir, adapter, dev, "info")
 
 
+def _read_bytes_nofollow(path):
+    _reject_symlink(path, "file")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"expected regular file: {path}")
+        with os.fdopen(fd, "rb") as f:
+            return f.read()
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _read_text_nofollow(path):
+    return _read_bytes_nofollow(path).decode("utf-8", errors="replace")
+
+
+def _tighten_existing_file_mode(path):
+    _reject_symlink(path, "file")
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, f"expected regular file: {path}")
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o077:
+        os.chmod(path, mode & 0o600)
+
+
+def _enforce_private_backup_tree(backup_dir):
+    if not os.path.lexists(backup_dir):
+        return
+    ensure_private_dir(backup_dir)
+    for root, dirs, files in os.walk(backup_dir, followlinks=False):
+        for d in dirs:
+            dp = os.path.join(root, d)
+            _reject_symlink(dp, "backup directory")
+            ensure_private_dir(dp)
+        for fn in files:
+            fp = os.path.join(root, fn)
+            _reject_symlink(fp, "backup file")
+            _tighten_existing_file_mode(fp)
+
+
+def _collect_protected_backups(state):
+    """Collect backup paths referenced by incomplete intents, pending ops, or recovery."""
+    out = set()
+
+    def _walk(obj):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if k in ("backup", "backup_path", "backups") or isinstance(v, (dict, list)):
+                    _walk(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                _walk(item)
+        elif isinstance(obj, str) and obj:
+            out.add(os.path.normpath(os.path.abspath(obj)))
+
+    if isinstance(state, dict):
+        _walk(state.get("write_intent"))
+        _walk(state.get("recovery"))
+        for ds in (state.get("devices") or {}).values():
+            if isinstance(ds, dict):
+                _walk(ds.get("pending"))
+                _walk(ds.get("recovery"))
+    return out
+
+
+def _prune_hive_backups(backup_dir, protected_backups=()):
+    protected = {os.path.normpath(os.path.abspath(p)) for p in protected_backups}
+    old = sorted(glob.glob(os.path.join(backup_dir, "SYSTEM-*")))
+    for o in old[:-KEEP_HIVE_BACKUPS]:
+        norm = os.path.normpath(os.path.abspath(o))
+        if norm in protected or os.path.islink(o):
+            continue
+        os.remove(o)
+
+
+def _prune_linux_backups(backup_dir, protected_backups=()):
+    if not os.path.isdir(backup_dir) or os.path.islink(backup_dir):
+        return
+    protected = {os.path.normpath(os.path.abspath(p)) for p in protected_backups}
+    dirs = sorted(
+        os.path.join(backup_dir, name)
+        for name in os.listdir(backup_dir)
+        if name.startswith("linux-") and os.path.isdir(os.path.join(backup_dir, name))
+        and not os.path.islink(os.path.join(backup_dir, name))
+    )
+    for d in dirs[:-KEEP_LINUX_BACKUPS]:
+        norm_d = os.path.normpath(os.path.abspath(d))
+        if any(p == norm_d or p.startswith(norm_d + os.sep) for p in protected):
+            continue
+        shutil.rmtree(d)
+
+
 def linux_keys(env):
     """Return ({adapter: {device: KEYHEX}}, {adapter: set(invalid_devices)}, {adapter: set(ble_devices)})."""
     keys, invalid, ble = {}, {}, {}
-    for p in glob.glob(os.path.join(env.bt_dir, "??:??:??:??:??:??", "??:??:??:??:??:??", "info")):
-        dev_dir = os.path.dirname(p)
-        adapter, dev = os.path.basename(os.path.dirname(dev_dir)), os.path.basename(dev_dir)
-        try:
-            info = open(p, encoding="utf-8", errors="replace").read()
-        except OSError:
-            invalid.setdefault(adapter, set()).add(dev)
-            continue
-        if BLE_SECTION_RE.search(info):
-            ble.setdefault(adapter, set()).add(dev)
-        k, bad = parse_linux_link_key(info)
-        if k:
-            keys.setdefault(adapter, {})[dev] = k
-        elif bad:
-            invalid.setdefault(adapter, set()).add(dev)
+    if not os.path.lexists(env.bt_dir):
+        return keys, invalid, ble
+    _reject_symlink(env.bt_dir, "Bluetooth directory")
+    if not os.path.isdir(env.bt_dir):
+        return keys, invalid, ble
+    with os.scandir(env.bt_dir) as ad_it:
+        for ad_entry in ad_it:
+            if not MAC_RE.match(ad_entry.name):
+                continue
+            if ad_entry.is_symlink():
+                raise OSError(errno.ELOOP, f"refusing symlink adapter directory: {ad_entry.path}")
+            if not ad_entry.is_dir(follow_symlinks=False):
+                continue
+            adapter = ad_entry.name
+            with os.scandir(ad_entry.path) as dev_it:
+                for dev_entry in dev_it:
+                    if not MAC_RE.match(dev_entry.name):
+                        continue
+                    dev = dev_entry.name
+                    if dev_entry.is_symlink():
+                        env.log(f"warning: refusing symlink pairing directory {dev_entry.path}")
+                        invalid.setdefault(adapter, set()).add(dev)
+                        continue
+                    if not dev_entry.is_dir(follow_symlinks=False):
+                        continue
+                    info_path = os.path.join(dev_entry.path, "info")
+                    if not os.path.lexists(info_path):
+                        continue
+                    try:
+                        info = _read_text_nofollow(info_path)
+                    except OSError as exc:
+                        env.log(f"warning: refusing unreadable or symlink pairing record {info_path} ({exc})")
+                        invalid.setdefault(adapter, set()).add(dev)
+                        continue
+                    if BLE_SECTION_RE.search(info):
+                        ble.setdefault(adapter, set()).add(dev)
+                    k, bad = parse_linux_link_key(info)
+                    if k:
+                        keys.setdefault(adapter, {})[dev] = k
+                    elif bad:
+                        invalid.setdefault(adapter, set()).add(dev)
     return keys, invalid, ble
+
+
+def _inspect_linkkey_section(info):
+    """Parse [LinkKey] in a BlueZ info file without inventing missing metadata.
+
+    Returns (has_section, key_hex_or_none, key_line_idx_or_none, error_reason_or_none).
+    Requires Key=<32-hex>, Type=<digits>, and PINLength=<digits> with no duplicate
+    [LinkKey] section or duplicate fields.
+    """
+    lines = info.splitlines(keepends=True)
+    in_linkkey = False
+    found_section = False
+    key_idx = None
+    key_val = None
+    key_type = None
+    pin_len = None
+
+    for idx, raw in enumerate(lines):
+        stripped = raw.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if stripped == "[LinkKey]":
+                if found_section:
+                    return True, None, None, "duplicate [LinkKey] section"
+                found_section = True
+                in_linkkey = True
+            else:
+                in_linkkey = False
+            continue
+        if not in_linkkey or not stripped or stripped.startswith("#") or stripped.startswith(";"):
+            continue
+        if "=" not in stripped:
+            continue
+        k, v = stripped.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if k == "Key":
+            if key_idx is not None:
+                return True, None, None, "duplicate Key= in [LinkKey]"
+            key_idx = idx
+            key_val = v
+        elif k == "Type":
+            if key_type is not None:
+                return True, None, None, "duplicate Type= in [LinkKey]"
+            key_type = v
+        elif k == "PINLength":
+            if pin_len is not None:
+                return True, None, None, "duplicate PINLength= in [LinkKey]"
+            pin_len = v
+
+    if not found_section:
+        return False, None, None, None
+    if key_val is None or not KEY_RE.match(key_val):
+        return True, None, None, "missing or invalid [LinkKey] Key="
+    if key_type is None or not key_type.isdigit():
+        return True, None, None, "missing or invalid [LinkKey] Type="
+    if pin_len is None or not pin_len.isdigit():
+        return True, None, None, "missing or invalid [LinkKey] PINLength="
+    return True, key_val.upper(), key_idx, None
 
 
 def parse_linux_link_key(info):
     """Return (KEYHEX_or_None, has_invalid_linkkey_section)."""
-    sec = re.search(r"^\[LinkKey\]\s*\n((?:(?!\[).*\n?)*)", info, re.M)
-    if not sec:
+    has_sec, key, _, err = _inspect_linkkey_section(info)
+    if not has_sec:
         return None, False
-    m = re.search(r"^Key=(.*)$", sec.group(1), re.M)
-    if not m:
+    if err is not None:
         return None, True
-    val = m.group(1).strip()
-    if not KEY_RE.match(val):
-        return None, True
-    return val.upper(), False
+    return key, False
 
 
 def current_key(info):
@@ -605,54 +821,149 @@ def current_key(info):
 
 
 def set_key(info, key):
-    if re.search(r"^\[LinkKey\]", info, re.M):
-        return re.sub(r"(^\[LinkKey\]\s*\n(?:(?!\[).*\n)*?)Key=[0-9A-Fa-f]*",
-                      lambda m: m.group(1) + "Key=" + key, info, count=1, flags=re.M)
-    return info.rstrip("\n") + f"\n\n[LinkKey]\nKey={key}\nType=4\nPINLength=0\n"
+    """Replace only [LinkKey] Key= in an existing valid record; refuse missing metadata."""
+    if not isinstance(key, str) or not KEY_RE.match(key):
+        raise ValueError("invalid 32-hex LinkKey")
+    key = key.upper()
+    has_sec, _, key_idx, err = _inspect_linkkey_section(info)
+    if not has_sec or err is not None or key_idx is None:
+        raise ValueError(err or "missing [LinkKey] section")
+    lines = info.splitlines(keepends=True)
+    orig = lines[key_idx]
+    eol = "\r\n" if orig.endswith("\r\n") else ("\n" if orig.endswith("\n") else "")
+    lines[key_idx] = f"Key={key}{eol}"
+    return "".join(lines)
 
 
 def device_name(env, adapter, dev):
     p = linux_info_path(env, adapter, dev)
-    if os.path.isfile(p):
-        m = re.search(r"^Name=(.*)$", open(p, encoding="utf-8", errors="replace").read(), re.M)
-        if m:
-            return m.group(1)
+    try:
+        if os.path.lexists(p) and not os.path.islink(p):
+            m = re.search(r"^Name=(.*)$", _read_text_nofollow(p), re.M)
+            if m:
+                return m.group(1)
+    except OSError:
+        pass
     return dev
 
 
-def write_linux_key(env, adapter, dev, key, create=False):
-    p = linux_info_path(env, adapter, dev)
-    tmp = p + ".btsync-new"
+def _write_private_bytes_atomic(target_dir, target_path, prefix, payload_bytes):
+    """Write payload_bytes via exclusive mkstemp, flush+fsync, os.replace, and fsync_dir."""
+    _reject_symlink(target_dir, "target directory")
+    if os.path.lexists(target_path):
+        _reject_symlink(target_path, "target file")
+    fd, tmp = tempfile.mkstemp(prefix=prefix, dir=target_dir)
     try:
-        if os.path.isfile(p):
-            bk = os.path.join(env.backup_dir, "linux-" + stamp(env), adapter, dev)
-            ensure_private_dir(env.backup_dir)
-            os.makedirs(bk, mode=0o700, exist_ok=True)
-            bk_file = os.path.join(bk, "info")
-            shutil.copy2(p, bk_file)
-            os.chmod(bk_file, 0o600)
-            info = set_key(open(p, encoding="utf-8", errors="replace").read(), key)
-        elif create:
-            os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
-            info = f"[General]\nName={dev}\nTrusted=true\nBlocked=false\n\n[LinkKey]\nKey={key}\nType=4\nPINLength=0\n"
-        else:
-            return False
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "wb") as f:
             os.fchmod(f.fileno(), 0o600)
-            f.write(info)
+            f.write(payload_bytes)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, p)
-        fsync_dir(os.path.dirname(p))
-        return True
-    except OSError as exc:
-        env.log(f"  failed to write Ubuntu pairing record ({exc})")
+        os.replace(tmp, target_path)
+        fsync_dir(target_dir)
+    except BaseException:
         try:
-            if os.path.exists(tmp):
+            if os.path.lexists(tmp):
                 os.unlink(tmp)
         except OSError:
             pass
+        raise
+
+
+def _create_verified_linux_backup(env, adapter, dev, existing_bytes):
+    """Create a private 0o600 verified backup of an existing Ubuntu info file."""
+    _reject_symlink(env.state_dir, "state_dir")
+    _enforce_private_backup_tree(env.backup_dir)
+    ensure_private_dir(env.backup_dir)
+    base_name = "linux-" + stamp(env)
+    suffix = 0
+    while True:
+        sess_name = base_name if suffix == 0 else f"{base_name}-{suffix}"
+        sess_dir = os.path.join(env.backup_dir, sess_name)
+        ad_dir = os.path.join(sess_dir, adapter)
+        dev_dir = os.path.join(ad_dir, dev)
+        bk_file = os.path.join(dev_dir, "info")
+        if not os.path.lexists(bk_file):
+            break
+        suffix += 1
+    for d in (sess_dir, ad_dir, dev_dir):
+        ensure_private_dir(d)
+    _write_private_bytes_atomic(dev_dir, bk_file, ".info.bak.tmp-", existing_bytes)
+    verified = _read_bytes_nofollow(bk_file)
+    if verified != existing_bytes or stat.S_IMODE(os.lstat(bk_file).st_mode) != 0o600:
+        raise OSError("Linux pairing backup verification failed")
+    return bk_file
+
+
+def write_linux_key(env, adapter, dev, key, create=False, expected_sha256=None, backup_out=None):
+    if not isinstance(key, str) or not KEY_RE.match(key):
+        env.log(f"  refusing invalid 32-hex LinkKey for {dev}")
+        return False
+    key = key.upper()
+    ad_dir = os.path.join(env.bt_dir, adapter)
+    dev_dir = os.path.join(ad_dir, dev)
+    p = os.path.join(dev_dir, "info")
+    try:
+        _reject_symlink(env.bt_dir, "Bluetooth directory")
+        ensure_private_dir(env.bt_dir)
+        _reject_symlink(ad_dir, "adapter directory")
+        if os.path.lexists(ad_dir):
+            ensure_private_dir(ad_dir)
+        elif create:
+            ensure_private_dir(ad_dir)
+        _reject_symlink(dev_dir, "device directory")
+        if os.path.lexists(dev_dir):
+            ensure_private_dir(dev_dir)
+        elif create:
+            ensure_private_dir(dev_dir)
+        else:
+            return False
+
+        if os.path.lexists(p):
+            _reject_symlink(p, "Ubuntu info file")
+            _tighten_existing_file_mode(p)
+            existing_bytes = _read_bytes_nofollow(p)
+            if expected_sha256 is not None:
+                if hashlib.sha256(existing_bytes).hexdigest() != expected_sha256:
+                    env.log(f"  aborting write for {dev}: Ubuntu info record changed before write")
+                    return False
+            existing_text = existing_bytes.decode("utf-8", errors="replace")
+            try:
+                info = set_key(existing_text, key)
+            except ValueError as exc:
+                env.log(f"  refusing unsafe Ubuntu pairing record repair for {dev} ({exc})")
+                return False
+            bk_file = _create_verified_linux_backup(env, adapter, dev, existing_bytes)
+            if backup_out is not None:
+                backup_out.append(bk_file)
+        elif create:
+            info = f"[General]\nName={dev}\nTrusted=true\nBlocked=false\n\n[LinkKey]\nKey={key}\nType=4\nPINLength=0\n"
+            env.log(
+                f"  experimental --create for {dev}: created Ubuntu record with assumed metadata "
+                "(Type=4, PINLength=0; excluded from validated support claims)"
+            )
+        else:
+            return False
+
+        payload_bytes = info.encode("utf-8")
+        _write_private_bytes_atomic(dev_dir, p, ".info.tmp-", payload_bytes)
+        ensure_private_dir(dev_dir)
+
+        # Destination read-back verification before caller marks baseline complete.
+        readback_bytes = _read_bytes_nofollow(p)
+        if readback_bytes != payload_bytes:
+            env.log(f"  Ubuntu pairing record read-back mismatch for {dev}")
+            return False
+        if stat.S_IMODE(os.lstat(p).st_mode) != 0o600:
+            env.log(f"  Ubuntu pairing record permissions verification failed for {dev}")
+            return False
+        rb_key, rb_bad = parse_linux_link_key(readback_bytes.decode("utf-8", errors="replace"))
+        if rb_bad or rb_key != key:
+            env.log(f"  Ubuntu pairing record parsed verification failed for {dev}")
+            return False
+        return True
+    except OSError as exc:
+        env.log(f"  failed to write Ubuntu pairing record ({exc})")
         return False
 
 
@@ -661,14 +972,72 @@ def key_fingerprint(key):
     return "sha256:" + hashlib.sha256(key.upper().encode("ascii")).hexdigest()
 
 
+class SyncLockBusy(Exception):
+    """Raised when another synchronization run holds the exclusive sync lock."""
+
+
+def _reject_symlink(path, label="path"):
+    if os.path.islink(path):
+        raise OSError(errno.ELOOP, f"refusing symlink {label}: {path}")
+
+
+def _tighten_existing_dir_mode(path):
+    """Strip group/other permissions on existing dirs without adding write bits to read-only dirs."""
+    _reject_symlink(path, "directory")
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(errno.ENOTDIR, f"expected directory, got non-directory: {path}")
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o077:
+        os.chmod(path, mode & 0o700)
+
+
 def ensure_private_dir(path):
-    os.makedirs(path, mode=0o700, exist_ok=True)
-    os.chmod(path, 0o700)
+    _reject_symlink(path, "directory")
+    if not os.path.lexists(path):
+        os.makedirs(path, mode=0o700, exist_ok=True)
+    _tighten_existing_dir_mode(path)
+    if stat.S_IMODE(os.lstat(path).st_mode) == 0o700:
+        return
+    # Only promote to 0o700 if owner already has write+exec or directory was freshly created;
+    # leave explicit read-only (e.g. 0o500/0o555 -> 0o500) intact so permission tests fail cleanly.
+    cur = stat.S_IMODE(os.lstat(path).st_mode)
+    if (cur & 0o700) == 0o700:
+        os.chmod(path, 0o700)
+
+
+@contextlib.contextmanager
+def exclusive_sync_lock(state_dir, timeout=LOCK_WAIT_SECONDS, poll_interval=LOCK_POLL_INTERVAL):
+    """Acquire an exclusive non-blocking flock on <state_dir>/sync.lock with bounded wait."""
+    ensure_private_dir(state_dir)
+    lock_path = os.path.join(state_dir, "sync.lock")
+    _reject_symlink(lock_path, "lock file")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise SyncLockBusy("another bt-dualboot-sync run is already in progress")
+                time.sleep(min(poll_interval, remaining))
+        yield lock_path
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
 
 
 def fsync_dir(path):
     try:
-        fd = os.open(path, os.O_RDONLY)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0)
+        fd = os.open(path, flags)
     except OSError:
         return
     try:
@@ -747,12 +1116,15 @@ def _is_valid_v2_state(data):
 
 
 def load_state(env):
-    """Load state.json; return (v4_state, meta) where meta['kind'] is new|ok|v2|corrupt."""
+    """Load state.json; return (v4_state, meta) where meta['kind'] is new|ok|v2|corrupt|symlink."""
+    if os.path.islink(env.state_dir):
+        return new_v4_state(), {"kind": "symlink", "v2_baselines": {}, "error": f"refusing symlink state_dir: {env.state_dir}"}
     if not os.path.lexists(env.state_file):
         return new_v4_state(), {"kind": "new", "v2_baselines": {}}
+    if os.path.islink(env.state_file):
+        return new_v4_state(), {"kind": "symlink", "v2_baselines": {}, "error": f"refusing symlink state_file: {env.state_file}"}
     try:
-        with open(env.state_file, encoding="utf-8") as f:
-            data = json.load(f)
+        data = json.loads(_read_text_nofollow(env.state_file))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         return new_v4_state(), {"kind": "corrupt", "v2_baselines": {}, "error": str(exc)}
     if isinstance(data, dict) and "version" in data:
@@ -783,6 +1155,8 @@ def quarantine_corrupt_state(env):
 
 def _write_private_json(state_dir, target_path, prefix, data):
     ensure_private_dir(state_dir)
+    if os.path.lexists(target_path):
+        _reject_symlink(target_path, "state target file")
     fd, tmp = tempfile.mkstemp(prefix=prefix, dir=state_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -807,11 +1181,14 @@ def save_state(env, state):
 
 def load_settings(env):
     """Load private persistent settings; fail-closed to pull_only=True if corrupt."""
+    if os.path.islink(env.state_dir):
+        return {"pull_only": True}, f"refusing symlink state_dir ({env.state_dir})"
     if not os.path.lexists(env.settings_file):
         return {"pull_only": False}, None
+    if os.path.islink(env.settings_file):
+        return {"pull_only": True}, f"refusing symlink settings file ({env.settings_file})"
     try:
-        with open(env.settings_file, encoding="utf-8") as f:
-            data = json.load(f)
+        data = json.loads(_read_text_nofollow(env.settings_file))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         return {"pull_only": True}, f"corrupt settings file ({exc})"
     if not isinstance(data, dict) or not isinstance(data.get("pull_only", False), bool):
@@ -1025,6 +1402,239 @@ def _record_pre_reconciliation(ds, w, l, w_invalid, l_invalid, clean_hive, hive_
         "boot_id": boot_id_val,
         "observed_at": now,
     }
+
+
+def _read_linux_record_state(env, adapter, dev):
+    """Read and validate one Ubuntu device record safely. Returns (exists, sha256, key, invalid)."""
+    ad_dir = os.path.join(env.bt_dir, adapter)
+    dev_dir = os.path.join(ad_dir, dev)
+    info_path = os.path.join(dev_dir, "info")
+    try:
+        _reject_symlink(env.bt_dir, "Bluetooth directory")
+        if os.path.lexists(ad_dir):
+            _reject_symlink(ad_dir, "adapter directory")
+        if os.path.lexists(dev_dir):
+            _reject_symlink(dev_dir, "device directory")
+        if not os.path.lexists(info_path):
+            return False, None, None, False
+        raw = _read_bytes_nofollow(info_path)
+    except OSError:
+        return True, None, None, True
+    sha = hashlib.sha256(raw).hexdigest()
+    key, bad = parse_linux_link_key(raw.decode("utf-8", errors="replace"))
+    return True, sha, key, bool(bad or key is None)
+
+
+def _snapshot_linux_records(env, lkeys, linvalid):
+    """Capture SHA-256 fingerprints of initial Ubuntu records for post-stop revalidation."""
+    snaps = {}
+    for ad in set(lkeys) | set(linvalid):
+        for dv in set(lkeys.get(ad, {})) | set(linvalid.get(ad, set())):
+            exists, sha, key, bad = _read_linux_record_state(env, ad, dv)
+            snaps[(ad, dv)] = {"exists": exists, "sha256": sha, "key": key, "invalid": bad}
+    return snaps
+
+
+def _reconcile_post_stop_change(a, env, state, ds, name, sid, w, ble_present, is_create,
+                                pre, post_exists, post_sha, post_key, post_invalid,
+                                cur_boot_id, cur_inst_id, win_trusted, clean_hive,
+                                hive_usable, installation_changed, is_boot_run):
+    """Handle a target Ubuntu record that changed while stopping BlueZ.
+
+    Returns (proceed_with_write_bool, needs_attention_bool).
+    """
+    log = env.log
+    if is_create:
+        if not post_exists:
+            return True, False
+        log(f"{name}: Ubuntu pairing record appeared while stopping BlueZ; aborting --create")
+        re_dec = decide_device(
+            sid=sid, w=w, l=post_key, w_invalid=False, l_invalid=post_invalid,
+            win_trusted=win_trusted, clean_hive=clean_hive, hive_usable=hive_usable,
+            installation_changed=installation_changed, cur_boot_id=cur_boot_id,
+            is_boot_run=is_boot_run, cur_inst_id=cur_inst_id, ds=ds,
+            snap=state.get("session_snapshot", {}).get(sid),
+            top_write_intent=state.get("write_intent"), create=False,
+        )
+        if re_dec["action"] == "in_sync":
+            ds["baseline"] = w
+            ds["pending"] = None
+            ds["last_synced_at"] = env.now()
+            ds["outcome"] = "partially_supported" if ble_present else "in_sync"
+            return False, False
+        ds["outcome"] = "needs_attention"
+        return False, True
+
+    if not post_exists:
+        log(f"{name}: Ubuntu pairing record disappeared while stopping BlueZ; aborting write")
+        ds["pending"] = None
+        ds["outcome"] = "missing"
+        return False, False
+    if post_invalid:
+        log(f"{name}: Ubuntu pairing record became invalid/unsafe while stopping BlueZ; aborting write")
+        ds["pending"] = None
+        ds["outcome"] = "needs_attention"
+        return False, True
+    if post_sha == pre.get("sha256"):
+        return True, False
+
+    log(f"{name}: Ubuntu pairing record changed while stopping BlueZ; aborting blind overwrite")
+    re_dec = decide_device(
+        sid=sid, w=w, l=post_key, w_invalid=False, l_invalid=False,
+        win_trusted=win_trusted, clean_hive=clean_hive, hive_usable=hive_usable,
+        installation_changed=installation_changed, cur_boot_id=cur_boot_id,
+        is_boot_run=is_boot_run, cur_inst_id=cur_inst_id, ds=ds,
+        snap=state.get("session_snapshot", {}).get(sid),
+        top_write_intent=state.get("write_intent"), create=a.create,
+    )
+    if re_dec["action"] == "in_sync":
+        ds["baseline"] = w
+        ds["pending"] = None
+        ds["last_synced_at"] = env.now()
+        ds["outcome"] = "partially_supported" if ble_present else "in_sync"
+        return False, False
+    if re_dec["action"] == "pull":
+        ds["pending"] = _make_pending(
+            "pull", w, post_key, cur_boot_id, env.now(), cur_inst_id,
+            "Ubuntu record changed before write; retry required",
+            existing=ds.get("pending"),
+        )
+        ds["outcome"] = "pending_pull"
+        return False, False
+    ds["pending"] = None
+    ds["outcome"] = "needs_attention"
+    return False, True
+
+
+def _apply_linux_updates(a, env, state, devices, linux_updates, lsnaps, cur_boot_id, cur_inst_id,
+                         win_trusted, clean_hive, hive_usable, installation_changed, is_boot_run,
+                         imported):
+    """Coordinate BlueZ stop/re-read/write/restore for planned Ubuntu pairing updates.
+
+    Returns (pulled_count, needs_attention_flag).
+    """
+    log = env.log
+    pulled = 0
+    needs_attention = False
+
+    if a.no_restart and env.bluez.is_active():
+        for adapter, dev, w, l, sid, dec, ble_present, is_create in linux_updates:
+            ds = devices[sid]
+            name = device_name(env, adapter, dev)
+            log(f"{name}: BlueZ is active and --no-restart prevents stopping it; deferring Ubuntu write")
+            if not is_create and l is not None:
+                ds["pending"] = _make_pending(
+                    "pull", w, l, cur_boot_id, env.now(), cur_inst_id,
+                    "deferred: BlueZ active with --no-restart", existing=ds.get("pending"),
+                )
+                ds["outcome"] = "pending_pull"
+            else:
+                ds["outcome"] = "missing"
+        return pulled, needs_attention
+
+    was_active = env.bluez.is_active()
+    prior_powered = {}
+    if was_active:
+        get_p = getattr(env.bluez, "get_powered", None)
+        if callable(get_p):
+            for adapter in sorted({ad for ad, *_ in linux_updates}):
+                prior_powered[adapter] = get_p(adapter)
+
+    stopped_bluez = False
+    updates_to_apply = list(linux_updates)
+    try:
+        if was_active:
+            try:
+                env.bluez.stop()
+                if env.bluez.is_active():
+                    raise RuntimeError("bluetooth service remained active after stop")
+                stopped_bluez = True
+            except Exception as exc:
+                log(f"error: failed to stop bluetooth before Ubuntu write ({exc}); aborting Linux writes")
+                if not env.bluez.is_active():
+                    stopped_bluez = True
+                for adapter, dev, w, l, sid, dec, ble_present, is_create in linux_updates:
+                    ds = devices[sid]
+                    if not is_create and l is not None:
+                        ds["pending"] = _make_pending(
+                            "pull", w, l, cur_boot_id, env.now(), cur_inst_id,
+                            f"bluetooth stop failed: {exc}", existing=ds.get("pending"),
+                        )
+                        ds["outcome"] = "pending_pull"
+                    else:
+                        ds["outcome"] = "error"
+                updates_to_apply = []
+
+        for adapter, dev, w, l, sid, dec, ble_present, is_create in updates_to_apply:
+            ds = devices[sid]
+            name = device_name(env, adapter, dev)
+            pre = lsnaps.get((adapter, dev), {"exists": False, "sha256": None, "key": None, "invalid": False})
+            post_exists, post_sha, post_key, post_invalid = _read_linux_record_state(env, adapter, dev)
+            proceed, att = _reconcile_post_stop_change(
+                a, env, state, ds, name, sid, w, ble_present, is_create,
+                pre, post_exists, post_sha, post_key, post_invalid,
+                cur_boot_id, cur_inst_id, win_trusted, clean_hive,
+                hive_usable, installation_changed, is_boot_run,
+            )
+            if att:
+                needs_attention = True
+            if not proceed:
+                continue
+
+            if env.bluez.is_active():
+                raise RuntimeError("refusing Ubuntu pairing write while BlueZ is active")
+
+            bk_holder = []
+            ok = write_linux_key(
+                env, adapter, dev, w, create=is_create,
+                expected_sha256=None if is_create else pre.get("sha256"),
+                backup_out=bk_holder,
+            )
+            if ok:
+                ds["baseline"] = w
+                ds["pending"] = None
+                ds["last_synced_at"] = env.now()
+                ds["outcome"] = "partially_supported" if ble_present else "in_sync"
+                if dec.get("superseded_candidate"):
+                    sup = dec["superseded_candidate"]
+                    ds["superseded_candidate"] = {
+                        "key": sup,
+                        "fingerprint": key_fingerprint(sup),
+                        "source": "ubuntu",
+                        "superseded_by": w,
+                        "superseded_at": env.now(),
+                        "boot_id": cur_boot_id,
+                    }
+                imported[sid] = w
+                pulled += 1
+            elif not is_create and l is not None:
+                pend = _make_pending(
+                    "pull", w, l, cur_boot_id, env.now(), cur_inst_id,
+                    dec["reason"], existing=ds.get("pending"),
+                )
+                if bk_holder:
+                    pend["backup_path"] = bk_holder[0]
+                ds["pending"] = pend
+                ds["outcome"] = "pending_pull"
+            else:
+                ds["outcome"] = "error"
+    finally:
+        if stopped_bluez:
+            try:
+                env.bluez.start()
+            except Exception as exc:
+                log(f"warning: failed to restart bluetooth service ({exc})")
+            else:
+                set_p = getattr(env.bluez, "set_powered", None)
+                if callable(set_p):
+                    for adapter, pstate in prior_powered.items():
+                        if pstate is not None:
+                            try:
+                                set_p(adapter, pstate)
+                            except Exception as exc:
+                                log(f"warning: failed to restore Bluetooth powered state for {adapter} ({exc})")
+
+    return pulled, needs_attention
 
 
 def _update_session_snapshots(state, is_boot_run, cur_boot_id, now, lkeys, wkeys,
@@ -1269,6 +1879,25 @@ def run_sync(a, env):
         if inspect_only:
             log("error: --set-pull-only / --unset-pull-only cannot be combined with --status or --dry-run")
             return EXIT_ERROR
+    if inspect_only:
+        return _run_sync_body(a, env, inspect_only=True)
+    lock_fn = getattr(env, "lock", None) or exclusive_sync_lock
+    try:
+        with lock_fn(env.state_dir):
+            return _run_sync_body(a, env, inspect_only=False)
+    except SyncLockBusy as exc:
+        log(f"busy: {exc}")
+        log("exit category: busy")
+        return EXIT_BUSY
+    except OSError as exc:
+        log(f"error: unable to acquire sync lock ({exc})")
+        log("exit category: error")
+        return EXIT_ERROR
+
+
+def _run_sync_body(a, env, inspect_only):
+    log = env.log
+    if getattr(a, "set_pull_only", False) or getattr(a, "unset_pull_only", False):
         new_po = bool(a.set_pull_only)
         save_settings(env, {"pull_only": new_po})
         log(f"persistent pull-only mode {'enabled' if new_po else 'disabled'}")
@@ -1281,6 +1910,15 @@ def run_sync(a, env):
     effective_pull_only = bool(a.pull_only or persistent_pull_only or settings_err)
     mount_write = not (inspect_only or effective_pull_only)
     state, state_meta = load_state(env)
+    if state_meta["kind"] == "symlink":
+        log(f"error: {state_meta.get('error', 'symlink state path refused')}")
+        log("exit category: error")
+        return EXIT_ERROR
+    if not inspect_only:
+        if os.path.lexists(env.state_file):
+            _tighten_existing_file_mode(env.state_file)
+        if os.path.lexists(env.settings_file):
+            _tighten_existing_file_mode(env.settings_file)
     if state_meta["kind"] == "corrupt":
         if inspect_only:
             log(f"warning: corrupt state file detected ({state_meta.get('error', 'invalid')})")
@@ -1290,7 +1928,13 @@ def run_sync(a, env):
 
     cur_boot_id = env.boot_id()
     is_boot_run = (state.get("boot_id") != cur_boot_id)
-    lkeys, linvalid, lble = linux_keys(env)
+    try:
+        lkeys, linvalid, lble = linux_keys(env)
+    except OSError as exc:
+        log(f"error: refusing unsafe Ubuntu Bluetooth directory ({exc})")
+        log("exit category: error")
+        return EXIT_ERROR
+    lsnaps = _snapshot_linux_records(env, lkeys, linvalid) if not inspect_only else {}
     pulled = 0
     imported, pushed = {}, {}
     needs_attention = False
@@ -1389,6 +2033,7 @@ def run_sync(a, env):
                 set(wkeys) | set(lkeys) | set(linvalid) | set(winvalid) | set(wble) | set(lble) | state_adapters
             )
             pushes = []
+            linux_updates = []
 
             for adapter in all_adapters:
                 if (adapter not in lkeys and adapter not in linvalid and adapter not in lble
@@ -1468,43 +2113,16 @@ def run_sync(a, env):
                             if ble_present:
                                 ds["ble_present"] = True
                     elif act == "create":
-                        log(f"{name:<22} {dev}  Windows only -> adding to Ubuntu")
-                        if not a.dry_run and write_linux_key(env, adapter, dev, w, create=True):
-                            ds["baseline"] = w
-                            ds["pending"] = None
-                            ds["last_synced_at"] = env.now()
-                            ds["outcome"] = "partially_supported" if ble_present else "in_sync"
-                            imported[sid] = w
-                            pulled += 1
+                        log(f"{name:<22} {dev}  Windows only -> adding to Ubuntu (experimental --create; assumed Type=4, PINLength=0)")
+                        if not a.dry_run:
+                            linux_updates.append((adapter, dev, w, None, sid, dec, ble_present, True))
                     elif act == "pull":
                         if dec.get("superseded_candidate"):
                             log(f"{name}: Windows has a newer pairing since prior pending export -> updating Ubuntu (superseded candidate retained)")
                         else:
                             log(f"{name}: Windows has the newer pairing -> updating Ubuntu")
                         if not a.dry_run:
-                            if write_linux_key(env, adapter, dev, w):
-                                ds["baseline"] = w
-                                ds["pending"] = None
-                                ds["last_synced_at"] = env.now()
-                                ds["outcome"] = "partially_supported" if ble_present else "in_sync"
-                                if dec.get("superseded_candidate"):
-                                    sup = dec["superseded_candidate"]
-                                    ds["superseded_candidate"] = {
-                                        "key": sup,
-                                        "fingerprint": key_fingerprint(sup),
-                                        "source": "ubuntu",
-                                        "superseded_by": w,
-                                        "superseded_at": env.now(),
-                                        "boot_id": cur_boot_id,
-                                    }
-                                imported[sid] = w
-                                pulled += 1
-                            else:
-                                ds["pending"] = _make_pending(
-                                    "pull", w, l, cur_boot_id, env.now(), cur_inst_id,
-                                    dec["reason"], existing=ds.get("pending"),
-                                )
-                                ds["outcome"] = "pending_pull"
+                            linux_updates.append((adapter, dev, w, l, sid, dec, ble_present, False))
                     elif act == "push":
                         if effective_pull_only:
                             why = "persistent pull-only" if persistent_pull_only and not a.pull_only else "--pull-only"
@@ -1549,6 +2167,7 @@ def run_sync(a, env):
                 ok_push = push_to_windows(
                     env, wm, cs, [(ad, dv, k) for ad, dv, k, _, _, _, _ in pushes],
                     a.dry_run, safety_ok=safety_ok, safety_reasons=safety_reasons,
+                    protected_backups=_collect_protected_backups(state),
                 )
                 if not a.dry_run:
                     block_reason = "; ".join(safety_reasons) if not safety_ok else None
@@ -1586,6 +2205,14 @@ def run_sync(a, env):
                 log("exit category: error")
                 return EXIT_ERROR
             return 0
+        if linux_updates:
+            pulled, linux_attention = _apply_linux_updates(
+                a, env, state, devices, linux_updates, lsnaps, cur_boot_id, cur_inst_id,
+                win_trusted, clean_hive, hive_usable, installation_changed, is_boot_run,
+                imported,
+            )
+            if linux_attention:
+                needs_attention = True
         _update_session_snapshots(state, is_boot_run, cur_boot_id, env.now(),
                                   lkeys, wkeys, win_trusted and not installation_changed, imported, pushed)
         has_pending = any(
@@ -1602,6 +2229,8 @@ def run_sync(a, env):
             exit_cat = "complete"
             state["last_successful_sync_at"] = env.now()
         state["last_outcome"] = exit_cat
+        if os.path.lexists(env.backup_dir) and not os.path.islink(env.backup_dir):
+            _prune_linux_backups(env.backup_dir, _collect_protected_backups(state))
         save_state(env, state)
     except SystemExit:
         if not inspect_only and is_boot_run:
@@ -1617,9 +2246,6 @@ def run_sync(a, env):
             save_state(env, state)
         raise
 
-    if pulled and not a.no_restart and env.bluez.is_active():
-        log("restarting bluetooth so Ubuntu uses the new keys")
-        env.bluez.restart()
     if settings_err:
         log("exit category: error")
         return EXIT_ERROR

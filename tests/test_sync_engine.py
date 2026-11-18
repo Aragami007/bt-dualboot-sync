@@ -31,7 +31,7 @@ class WindowsRepaired(EngineTestCase):
         self.assertIn("Type=5", self.sb.ubuntu_info())       # key type and other fields kept
         self.assertIn("Name=Noise 3", self.sb.ubuntu_info())
         self.assertEqual(NEW, self.sb.state()["devices"][SID]["baseline"])
-        self.assertEqual(["restart"], self.sb.bluez_actions)
+        self.assertEqual(["stop", "start", f"set_powered:{ADAPTER}:True"], self.sb.bluez_actions)
         self.assertEqual(1, len(self.sb.backups()))           # previous Ubuntu record kept
 
     def test_no_restart_flag_leaves_bluetooth_alone(self):
@@ -39,8 +39,15 @@ class WindowsRepaired(EngineTestCase):
         self.sb.ubuntu_record(OLD)
         self.sb.baseline(OLD)
 
+        # With BlueZ running, --no-restart refuses to race or stop BlueZ (defers as pending pull)
         self.sb.sync("--no-restart")
+        self.assertEqual(OLD, self.sb.ubuntu_key())
+        self.assertEqual([], self.sb.bluez_actions)
+        self.assertEqual("pull", self.sb.state()["devices"][SID]["pending"]["direction"])
 
+        # With BlueZ stopped (boot/shutdown), --no-restart writes cleanly without starting BlueZ
+        self.sb.bluez_running = False
+        self.sb.sync("--no-restart")
         self.assertEqual(NEW, self.sb.ubuntu_key())
         self.assertEqual([], self.sb.bluez_actions)
 
@@ -229,7 +236,9 @@ class WindowsUnavailable(EngineTestCase):
             self.sb.sync()
 
         self.assertIn("No readable Windows partition", str(cm.exception))
-        self.assertNothingChanged(before)
+        after = self.sb.snapshot()
+        after.pop(os.path.join(self.sb.state_dir, "sync.lock"), None)
+        self.assertEqual(before, after)
         self.assertEqual([], self.sb.bluez_actions)
 
 
@@ -290,7 +299,8 @@ class StatePersistenceAndMigration(EngineTestCase):
         self.assertEqual(NEW, st["session_snapshot"][SID]["ubuntu_key"])
         self.assertEqual(0o700, stat.S_IMODE(os.stat(self.sb.state_dir).st_mode))
         self.assertEqual(0o600, stat.S_IMODE(os.stat(os.path.join(self.sb.state_dir, "state.json")).st_mode))
-        self.assertEqual(["state.json"], sorted(os.listdir(self.sb.state_dir)))
+        self.assertEqual(0o600, stat.S_IMODE(os.stat(os.path.join(self.sb.state_dir, "sync.lock")).st_mode))
+        self.assertEqual(["state.json", "sync.lock"], sorted(os.listdir(self.sb.state_dir)))
 
     def test_v2_baseline_is_dropped_when_uncorroborated_by_current_records(self):
         self.sb.windows_hive({DEVICE: NEW})
@@ -506,7 +516,7 @@ class DecisionRulesAndPendingRecovery(EngineTestCase):
         # Windows becomes available later in boot-1 with NEW -> import updates expected Ubuntu state
         self.sb.windows_present = True
         self.sb.windows_hive({DEVICE: NEW})
-        self.assertEqual(0, self.sb.sync("--no-restart"))
+        self.assertEqual(0, self.sb.sync())
         self.assertEqual(NEW, self.sb.ubuntu_key())
         self.assertEqual(NEW, self.sb.state()["session_snapshot"][SID]["expected_ubuntu_key"])
 
