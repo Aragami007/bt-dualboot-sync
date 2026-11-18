@@ -25,7 +25,7 @@ Runs automatically at every Ubuntu boot and shutdown (systemd). Manual use, as r
   bt-dualboot-sync --create     also add devices paired only in Windows to Ubuntu
   bt-dualboot-sync --no-restart don't restart bluetooth.service after changing keys
 """
-import argparse, glob, json, os, re, shutil, struct, subprocess, sys, tempfile, time
+import argparse, glob, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, time
 from dataclasses import dataclass
 from typing import Callable
 
@@ -34,6 +34,10 @@ STATE_DIR = "/var/lib/bt-dualboot-sync"
 KEEP_HIVE_BACKUPS = 5
 PREFIX = "HKEY_LOCAL_MACHINE\\SYSTEM"
 TAG = "bt-dualboot-sync"
+STATE_VERSION = 4
+INCOMPLETE_INTENT_STATUSES = frozenset({"in_progress", "incomplete", "writing", "unverified"})
+SID_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}/[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
+KEY_RE = re.compile(r"^[0-9A-Fa-f]{32}$")
 
 
 def log(msg):
@@ -185,23 +189,27 @@ class WindowsMount:
 
 
 def reged_export(env, hive, key, out):
-    env.run(["reged", "-x", hive, PREFIX, key, out])
-    if os.path.isfile(out) and os.path.getsize(out) > 0:
-        return open(out, encoding="utf-8", errors="replace").read()
-    return ""
+    res = env.run(["reged", "-x", hive, PREFIX, key, out])
+    if res.returncode == 0 and os.path.isfile(out) and os.path.getsize(out) > 0:
+        return open(out, encoding="utf-8", errors="replace").read(), True
+    return "", (res.returncode == 0)
 
 
 def current_controlset(env, hive, td):
-    m = re.search(r'"Current"=dword:([0-9a-fA-F]{8})', reged_export(env, hive, "\\Select", os.path.join(td, "sel.reg")))
-    return f"ControlSet{int(m.group(1), 16):03d}" if m else "ControlSet001"
+    text, ok = reged_export(env, hive, "\\Select", os.path.join(td, "sel.reg"))
+    if not ok:
+        return None
+    m = re.search(r'"Current"=dword:([0-9a-fA-F]{8})', text)
+    return f"ControlSet{int(m.group(1), 16):03d}" if m else None
 
 
 def parse_reg(text):
-    """{adapter: {device: KEYHEX}} for classic BR/EDR link keys in a .reg export."""
+    """Return ({adapter: {device: KEYHEX}}, {adapter: set(invalid_devices)}) for classic BR/EDR keys."""
     text = re.sub(r"\\\r?\n\s*", "", text)
-    result, adapter = {}, None
+    result, invalid, adapter = {}, {}, None
     sec_re = re.compile(r"^\[.*\\Keys\\([0-9a-fA-F]{12})\]$")
-    val_re = re.compile(r'^"([0-9a-fA-F]{12})"=hex:([0-9a-fA-F,\s]+)$')
+    hex_re = re.compile(r'^"([0-9a-fA-F]{12})"=hex:([0-9a-fA-F,\s]+)$')
+    any_val_re = re.compile(r'^"([0-9a-fA-F]{12})"=(.+)$')
     for line in text.splitlines():
         line = line.strip()
         if line.startswith("["):
@@ -209,12 +217,19 @@ def parse_reg(text):
             adapter = mac_colon(m.group(1)) if m else None  # LE devices are deeper subkeys: skipped
             continue
         if adapter:
-            m = val_re.match(line)
+            m = hex_re.match(line)
             if m:
                 b = [x for x in re.split(r"[,\s]+", m.group(2)) if x]
+                dev = mac_colon(m.group(1))
                 if len(b) == 16:
-                    result.setdefault(adapter, {})[mac_colon(m.group(1))] = "".join(b).upper()
-    return result
+                    result.setdefault(adapter, {})[dev] = "".join(b).upper()
+                else:
+                    invalid.setdefault(adapter, set()).add(dev)
+                continue
+            m = any_val_re.match(line)
+            if m:
+                invalid.setdefault(adapter, set()).add(mac_colon(m.group(1)))
+    return result, invalid
 
 
 def windows_keys(env, hive):
@@ -224,8 +239,13 @@ def windows_keys(env, hive):
         local = os.path.join(td, "SYSTEM")
         shutil.copyfile(hive, local)
         cs = current_controlset(env, local, td)
-        text = reged_export(env, local, f"\\{cs}\\Services\\BTHPORT\\Parameters\\Keys", os.path.join(td, "k.reg"))
-        return parse_reg(text), cs
+        if not cs:
+            return {}, {}, None, False
+        text, ok = reged_export(env, local, f"\\{cs}\\Services\\BTHPORT\\Parameters\\Keys", os.path.join(td, "k.reg"))
+        if not ok:
+            return {}, {}, cs, False
+        keys, invalid = parse_reg(text)
+        return keys, invalid, cs, True
 
 
 def hive_is_clean(path):
@@ -261,18 +281,19 @@ def push_to_windows(env, wm, cs, updates, dry_run):
             f.write("\n".join(reg) + "\n")
         # -C commit without asking, -N only overwrite existing same-size values (no new allocations)
         r = env.run(["reged", "-I", "-C", "-N", work, PREFIX, rf])
-        got, _ = (parse_reg(reged_export(env, work, f"\\{cs}\\Services\\BTHPORT\\Parameters\\Keys",
-                                         os.path.join(td, "v.reg"))), None)
+        text, ok = reged_export(env, work, f"\\{cs}\\Services\\BTHPORT\\Parameters\\Keys", os.path.join(td, "v.reg"))
+        got, _ = parse_reg(text) if ok else ({}, {})
         bad = [d for a, d, k in updates if got.get(a, {}).get(d) != k]
-        if bad or not hive_is_clean(work):
+        if not ok or bad or not hive_is_clean(work):
             env.log(f"  registry edit did not verify ({', '.join(bad) or 'header'}) — Windows left untouched")
             if r.stderr.strip():
                 env.log("  reged: " + r.stderr.strip().splitlines()[-1])
             return False
         # Back up the real hive, then replace it with the verified copy.
-        os.makedirs(env.backup_dir, exist_ok=True)
+        ensure_private_dir(env.backup_dir)
         bk = os.path.join(env.backup_dir, "SYSTEM-" + stamp(env))
         shutil.copy2(wm.hive, bk)
+        os.chmod(bk, 0o600)
         old = sorted(glob.glob(os.path.join(env.backup_dir, "SYSTEM-*")))
         for o in old[:-KEEP_HIVE_BACKUPS]:
             os.remove(o)
@@ -294,19 +315,37 @@ def linux_info_path(env, adapter, dev):
 
 
 def linux_keys(env):
-    keys = {}
+    """Return ({adapter: {device: KEYHEX}}, {adapter: set(invalid_devices)})."""
+    keys, invalid = {}, {}
     for p in glob.glob(os.path.join(env.bt_dir, "??:??:??:??:??:??", "??:??:??:??:??:??", "info")):
         dev_dir = os.path.dirname(p)
         adapter, dev = os.path.basename(os.path.dirname(dev_dir)), os.path.basename(dev_dir)
-        k = current_key(open(p, encoding="utf-8", errors="replace").read())
+        info = open(p, encoding="utf-8", errors="replace").read()
+        k, bad = parse_linux_link_key(info)
         if k:
             keys.setdefault(adapter, {})[dev] = k
-    return keys
+        elif bad:
+            invalid.setdefault(adapter, set()).add(dev)
+    return keys, invalid
+
+
+def parse_linux_link_key(info):
+    """Return (KEYHEX_or_None, has_invalid_linkkey_section)."""
+    sec = re.search(r"^\[LinkKey\]\s*\n((?:(?!\[).*\n?)*)", info, re.M)
+    if not sec:
+        return None, False
+    m = re.search(r"^Key=(.*)$", sec.group(1), re.M)
+    if not m:
+        return None, True
+    val = m.group(1).strip()
+    if not KEY_RE.match(val):
+        return None, True
+    return val.upper(), False
 
 
 def current_key(info):
-    m = re.search(r"^\[LinkKey\]\s*\n(?:(?!\[).*\n)*?Key=([0-9A-Fa-f]{32})", info, re.M)
-    return m.group(1).upper() if m else None
+    k, _ = parse_linux_link_key(info)
+    return k
 
 
 def set_key(info, key):
@@ -327,49 +366,344 @@ def device_name(env, adapter, dev):
 
 def write_linux_key(env, adapter, dev, key, create=False):
     p = linux_info_path(env, adapter, dev)
-    if os.path.isfile(p):
-        bk = os.path.join(env.backup_dir, "linux-" + stamp(env), adapter, dev)
-        os.makedirs(bk, exist_ok=True)
-        shutil.copy2(p, os.path.join(bk, "info"))
-        info = set_key(open(p, encoding="utf-8", errors="replace").read(), key)
-    elif create:
-        os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
-        info = f"[General]\nName={dev}\nTrusted=true\nBlocked=false\n\n[LinkKey]\nKey={key}\nType=4\nPINLength=0\n"
-    else:
+    tmp = p + ".btsync-new"
+    try:
+        if os.path.isfile(p):
+            bk = os.path.join(env.backup_dir, "linux-" + stamp(env), adapter, dev)
+            ensure_private_dir(env.backup_dir)
+            os.makedirs(bk, mode=0o700, exist_ok=True)
+            bk_file = os.path.join(bk, "info")
+            shutil.copy2(p, bk_file)
+            os.chmod(bk_file, 0o600)
+            info = set_key(open(p, encoding="utf-8", errors="replace").read(), key)
+        elif create:
+            os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+            info = f"[General]\nName={dev}\nTrusted=true\nBlocked=false\n\n[LinkKey]\nKey={key}\nType=4\nPINLength=0\n"
+        else:
+            return False
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(info)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, p)
+        fsync_dir(os.path.dirname(p))
+        return True
+    except OSError as exc:
+        env.log(f"  failed to write Ubuntu pairing record ({exc})")
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
         return False
-    with open(p + ".btsync-new", "w") as f:
-        f.write(info)
-    os.chmod(p + ".btsync-new", 0o600)
-    os.replace(p + ".btsync-new", p)
-    return True
 
 
 # =============================================================== state
-def load_state(env):
+def key_fingerprint(key):
+    return "sha256:" + hashlib.sha256(key.upper().encode("ascii")).hexdigest()
+
+
+def ensure_private_dir(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+def fsync_dir(path):
     try:
-        with open(env.state_file) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def new_v4_state():
+    return {
+        "version": STATE_VERSION,
+        "installation_id": None,
+        "boot_id": None,
+        "session_snapshot": {},
+        "devices": {},
+        "write_intent": None,
+        "last_outcome": None,
+    }
+
+
+def _valid_key_or_none(val):
+    return val is None or (isinstance(val, str) and bool(KEY_RE.match(val)))
+
+
+def _is_valid_v4_state(data):
+    if not isinstance(data, dict) or data.get("version") != STATE_VERSION:
+        return False
+    if data.get("installation_id") is not None and not isinstance(data.get("installation_id"), str):
+        return False
+    if data.get("boot_id") is not None and not isinstance(data.get("boot_id"), str):
+        return False
+    wi = data.get("write_intent")
+    if wi is not None and not isinstance(wi, dict):
+        return False
+    devs = data.get("devices")
+    snaps = data.get("session_snapshot")
+    if not isinstance(devs, dict) or not isinstance(snaps, dict):
+        return False
+    for sid, ds in devs.items():
+        if not isinstance(sid, str) or not SID_RE.match(sid) or not isinstance(ds, dict):
+            return False
+        if not _valid_key_or_none(ds.get("baseline")):
+            return False
+        if not _valid_key_or_none(ds.get("unverified_v2_baseline")):
+            return False
+        pend = ds.get("pending")
+        if pend is not None:
+            if not isinstance(pend, dict):
+                return False
+            if pend.get("direction") not in ("push", "pull"):
+                return False
+            if not (isinstance(pend.get("source_key"), str) and KEY_RE.match(pend["source_key"])):
+                return False
+            if not (isinstance(pend.get("target_key"), str) and KEY_RE.match(pend["target_key"])):
+                return False
+    for sid, snap in snaps.items():
+        if not isinstance(sid, str) or not SID_RE.match(sid) or not isinstance(snap, dict):
+            return False
+        for kfield in ("ubuntu_key", "boot_ubuntu_key", "expected_ubuntu_key", "windows_key"):
+            if not _valid_key_or_none(snap.get(kfield)):
+                return False
+    return True
+
+
+def _is_valid_v2_state(data):
+    if not isinstance(data, dict) or "version" in data:
+        return False
+    return all(isinstance(k, str) and SID_RE.match(k) and isinstance(v, str) and KEY_RE.match(v)
+               for k, v in data.items())
+
+
+def load_state(env):
+    """Load state.json; return (v4_state, meta) where meta['kind'] is new|ok|v2|corrupt."""
+    if not os.path.lexists(env.state_file):
+        return new_v4_state(), {"kind": "new", "v2_baselines": {}}
+    try:
+        with open(env.state_file, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return new_v4_state(), {"kind": "corrupt", "v2_baselines": {}, "error": str(exc)}
+    if isinstance(data, dict) and "version" in data:
+        if _is_valid_v4_state(data):
+            norm = new_v4_state()
+            norm.update(data)
+            return norm, {"kind": "ok", "v2_baselines": {}}
+        return new_v4_state(), {"kind": "corrupt", "v2_baselines": {}, "error": "invalid v4 schema"}
+    if _is_valid_v2_state(data):
+        v2 = {k.upper(): v.upper() for k, v in data.items()}
+        return new_v4_state(), {"kind": "v2", "v2_baselines": v2}
+    return new_v4_state(), {"kind": "corrupt", "v2_baselines": {}, "error": "invalid state format"}
+
+
+def quarantine_corrupt_state(env):
+    ensure_private_dir(env.state_dir)
+    base = os.path.join(env.state_dir, f"state.json.corrupt-{stamp(env)}")
+    target = base
+    n = 1
+    while os.path.exists(target):
+        target = f"{base}-{n}"
+        n += 1
+    os.replace(env.state_file, target)
+    os.chmod(target, 0o600)
+    fsync_dir(env.state_dir)
+    return target
 
 
 def save_state(env, state):
-    os.makedirs(env.state_dir, mode=0o700, exist_ok=True)
-    with open(env.state_file + ".new", "w") as f:
-        json.dump(state, f, indent=1, sort_keys=True)
-    os.chmod(env.state_file + ".new", 0o600)
-    os.replace(env.state_file + ".new", env.state_file)
+    ensure_private_dir(env.state_dir)
+    fd, tmp = tempfile.mkstemp(prefix="state.json.tmp-", dir=env.state_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)
+            json.dump(state, f, indent=2, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, env.state_file)
+        fsync_dir(env.state_dir)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
-def decide(w, l, s):
-    """Which way to copy. w/l = Windows/Ubuntu key, s = key both had at last sync."""
+def _flat_keys(nested):
+    return {f"{ad}/{dv}": k for ad, devs in nested.items() for dv, k in devs.items()}
+
+
+def _reconcile_v2_candidates(state, v2_baselines, lkeys, wkeys, win_trusted):
+    lflat = _flat_keys(lkeys)
+    wflat = _flat_keys(wkeys) if win_trusted else {}
+    for sid, cand in v2_baselines.items():
+        ds = state["devices"].setdefault(sid, {"baseline": None, "pending": None})
+        ds["unverified_v2_baseline"] = cand
+    for sid, ds in list(state["devices"].items()):
+        cand = ds.get("unverified_v2_baseline")
+        if not cand:
+            continue
+        l = lflat.get(sid)
+        w = wflat.get(sid)
+        if l == cand or (win_trusted and w == cand):
+            ds["baseline"] = cand
+            ds.pop("unverified_v2_baseline", None)
+        elif win_trusted:
+            ds["baseline"] = None
+            ds.pop("unverified_v2_baseline", None)
+
+
+def _make_pending(direction, source_key, target_key, boot_id, now, installation_id,
+                  reason, existing=None):
+    keep_origin = (existing and existing.get("direction") == direction
+                   and existing.get("source_key") == source_key
+                   and existing.get("target_key") == target_key)
+    return {
+        "direction": direction,
+        "source_key": source_key,
+        "target_key": target_key,
+        "source_fingerprint": key_fingerprint(source_key),
+        "target_fingerprint": key_fingerprint(target_key),
+        "intent_status": "planned",
+        "created_boot_id": existing["created_boot_id"] if keep_origin else boot_id,
+        "created_at": existing["created_at"] if keep_origin else now,
+        "installation_id": installation_id,
+        "reason": reason,
+    }
+
+
+def _intent_blocks_device(top_intent, sid):
+    if not isinstance(top_intent, dict):
+        return False
+    status = top_intent.get("status")
+    if status is None or status == "complete":
+        return False
+    targets = top_intent.get("devices")
+    if targets is None:
+        return True
+    return sid in targets
+
+
+def _pending_matches(pending, direction, source_key, target_key):
+    if not pending or pending.get("direction") != direction:
+        return False
+    if pending.get("source_key") != source_key or pending.get("target_key") != target_key:
+        return False
+    sfp = pending.get("source_fingerprint")
+    tfp = pending.get("target_fingerprint")
+    if sfp and sfp != key_fingerprint(source_key):
+        return False
+    if tfp and tfp != key_fingerprint(target_key):
+        return False
+    return True
+
+
+def decide_device(*, sid, w, l, w_invalid, l_invalid, win_trusted, clean_hive, hive_usable,
+                  installation_changed, cur_boot_id, is_boot_run, cur_inst_id, ds, snap,
+                  top_write_intent, create=False):
+    """Apply Spec v4 ordered decision rules for a single device."""
+    pending = ds.get("pending")
+    baseline = ds.get("baseline")
+
+    # Rule 1: incomplete write intent blocks affected writes
+    if _intent_blocks_device(top_write_intent, sid) or (
+            pending and pending.get("intent_status") in INCOMPLETE_INTENT_STATUSES):
+        return {"action": "blocked_intent", "reason": "incomplete write intent blocks writes"}
+
+    # Installation identity mismatch invalidates prior history
+    if installation_changed:
+        if win_trusted and w and l and w == l:
+            return {"action": "in_sync", "reason": "keys agree (installation identity changed)"}
+        return {"action": "needs_attention", "reason": "Windows installation identity changed"}
+
+    # Rule 2: missing, invalid, unsupported, or unusable records/hive
+    if l_invalid or w_invalid:
+        which = "Ubuntu" if l_invalid else "Windows"
+        return {"action": "needs_attention", "reason": f"invalid {which} pairing record"}
+    if not hive_usable:
+        return {"action": "needs_attention", "reason": "active Windows ControlSet unreadable"}
+    if w and not l:
+        if create and win_trusted:
+            return {"action": "create", "reason": "explicit --create from Windows"}
+        return {"action": "missing", "reason": "paired in Windows only",
+                "invalidate_pending": bool(pending and clean_hive)}
+    if l and not w:
+        if not clean_hive and pending and pending.get("direction") == "push":
+            return {"action": "deferred_dirty", "reason": "Windows hive not closed cleanly"}
+        return {"action": "missing", "reason": "paired in Ubuntu only",
+                "invalidate_pending": bool(pending and clean_hive)}
+    if not w and not l:
+        return {"action": "missing", "reason": "device record removed",
+                "invalidate_pending": bool(pending)}
+    if not clean_hive:
+        if pending:
+            return {"action": "deferred_dirty", "reason": "Windows hive not closed cleanly"}
+        if baseline and l != baseline:
+            return {"action": "deferred_dirty", "reason": "Windows hive not closed cleanly",
+                    "plan_push": (l, baseline)}
+        return {"action": "deferred_dirty", "reason": "Windows hive not closed cleanly"}
+
+    # Rule 3: valid Windows and Ubuntu keys agree
     if w == l:
-        return "same"
-    if s and l == s:
-        return "pull"          # only Windows changed
-    if s and w == s:
-        return "push"          # only Ubuntu changed
-    return "pull"              # first run / both changed: Windows wins (never writes Windows blindly)
+        return {"action": "in_sync", "reason": "in sync", "clear_pending": True}
+
+    # Rule 4: pending push with unchanged Ubuntu source and Windows target
+    if _pending_matches(pending, "push", l, w):
+        return {"action": "push", "reason": "pending export preserved", "preserve_pending": True}
+
+    # Rule 5: pending pull with unchanged Windows source and Ubuntu target
+    if _pending_matches(pending, "pull", w, l):
+        return {"action": "pull", "reason": "pending import preserved", "preserve_pending": True}
+
+    # Rule 6: pending operation's source or target changed -> invalidate stale plan & reconcile
+    prior_pending = pending if pending else None
+    stale_pending = bool(pending)
+
+    # Rule 7: trusted baseline exists and exactly one side differs
+    if baseline:
+        if l == baseline and w != baseline:
+            return {"action": "pull", "reason": "Windows changed since baseline",
+                    "invalidate_pending": stale_pending}
+        if w == baseline and l != baseline:
+            return {"action": "push", "reason": "Ubuntu changed since baseline",
+                    "invalidate_pending": stale_pending}
+
+    # Rule 8: current-boot Ubuntu change with Windows matching validated session observation
+    if not is_boot_run and snap:
+        exp_ubu = snap.get("expected_ubuntu_key", snap.get("ubuntu_key"))
+        val_win = snap.get("windows_key")
+        if exp_ubu and l != exp_ubu and val_win and w == val_win:
+            return {"action": "push", "reason": "current-boot Ubuntu pairing change",
+                    "invalidate_pending": stale_pending}
+
+    # Rule 9: boot-time pull when valid prior-session pending export proves Ubuntu predates new Windows key
+    if is_boot_run and prior_pending:
+        if (prior_pending.get("direction") == "push"
+                and prior_pending.get("intent_status") not in INCOMPLETE_INTENT_STATUSES
+                and prior_pending.get("created_boot_id") != cur_boot_id
+                and prior_pending.get("installation_id") == cur_inst_id
+                and prior_pending.get("source_key") == l
+                and prior_pending.get("target_key") != w):
+            return {"action": "pull",
+                    "reason": "Windows updated since prior-session pending Ubuntu export",
+                    "invalidate_pending": True,
+                    "superseded_candidate": l}
+
+    # Rule 10: no trustworthy evidence resolves the disagreement
+    return {"action": "needs_attention", "reason": "ambiguous disagreement; no trustworthy history",
+            "invalidate_pending": stale_pending}
 
 
 # =============================================================== main
@@ -384,67 +718,283 @@ def parse_args(argv):
     return ap.parse_args(argv)
 
 
+def _record_pre_reconciliation(ds, w, l, w_invalid, l_invalid, clean_hive, hive_usable,
+                               win_available, boot_id_val, now):
+    if not win_available:
+        win_status = "unavailable"
+    elif not clean_hive:
+        win_status = "unclean"
+    elif not hive_usable:
+        win_status = "unreadable"
+    elif w_invalid:
+        win_status = "invalid"
+    elif w:
+        win_status = "valid"
+    else:
+        win_status = "missing"
+    ds["pre_reconciliation"] = {
+        "ubuntu_key": l,
+        "windows_key": w if (win_available and clean_hive and hive_usable and not w_invalid) else None,
+        "ubuntu_status": "invalid" if l_invalid else ("valid" if l else "missing"),
+        "windows_status": win_status,
+        "boot_id": boot_id_val,
+        "observed_at": now,
+    }
+
+
+def _update_session_snapshots(state, is_boot_run, cur_boot_id, now, lkeys, wkeys,
+                              win_trusted, imported, pushed):
+    lflat = _flat_keys(lkeys)
+    wflat = _flat_keys(wkeys) if win_trusted else {}
+    if is_boot_run:
+        state["boot_id"] = cur_boot_id
+        snaps = {}
+        for sid, l_before in lflat.items():
+            verified_ubu = imported.get(sid, l_before)
+            val_win = pushed.get(sid) or (wflat.get(sid) if win_trusted else None)
+            if sid in imported:
+                val_win = imported[sid]
+            snaps[sid] = {
+                "boot_ubuntu_key": verified_ubu,
+                "expected_ubuntu_key": verified_ubu,
+                "ubuntu_key": verified_ubu,
+                "windows_key": val_win,
+                "recorded_at": now,
+            }
+        state["session_snapshot"] = snaps
+        return
+
+    snaps = state.setdefault("session_snapshot", {})
+    for sid, key in imported.items():
+        cur = snaps.get(sid, {})
+        snaps[sid] = {
+            "boot_ubuntu_key": cur.get("boot_ubuntu_key", key),
+            "expected_ubuntu_key": key,
+            "ubuntu_key": key,
+            "windows_key": key,
+            "recorded_at": cur.get("recorded_at", now),
+        }
+    for sid, key in pushed.items():
+        if sid in snaps:
+            snaps[sid]["windows_key"] = key
+    if win_trusted:
+        for sid, snap in snaps.items():
+            if snap.get("windows_key") is None and wflat.get(sid) and wflat.get(sid) == lflat.get(sid):
+                snap["windows_key"] = wflat[sid]
+
+
 def run_sync(a, env):
     """The one synchronization engine. Every entry point (boot, shutdown, manual, status)
     calls this with parsed args and an Env; nothing here reads the host except through env."""
     log = env.log
-    readonly = a.status or a.dry_run or a.pull_only
-    state = load_state(env)
+    inspect_only = a.status or a.dry_run
+    mount_write = not (a.status or a.dry_run or a.pull_only)
+    state, state_meta = load_state(env)
+    if state_meta["kind"] == "corrupt":
+        if inspect_only:
+            log(f"warning: corrupt state file detected ({state_meta.get('error', 'invalid')})")
+        else:
+            qpath = quarantine_corrupt_state(env)
+            log(f"corrupt state quarantined to {qpath}")
+
+    cur_boot_id = env.boot_id()
+    is_boot_run = (state.get("boot_id") != cur_boot_id)
+    lkeys, linvalid = linux_keys(env)
     pulled = 0
-    with env.mount(a.device, write=not readonly) as wm:
-        wkeys, cs = windows_keys(env, wm.hive)
-        lkeys = linux_keys(env)
-        pushes = []
-        for adapter in sorted(set(wkeys) | set(lkeys)):
-            if adapter not in lkeys and not os.path.isdir(os.path.join(env.bt_dir, adapter)):
-                continue
-            wd, ld = wkeys.get(adapter, {}), lkeys.get(adapter, {})
-            for dev in sorted(set(wd) | set(ld)):
-                sid, name = f"{adapter}/{dev}", device_name(env, adapter, dev)
-                w, l, s = wd.get(dev), ld.get(dev), state.get(sid)
-                if w and not l:
+    imported, pushed = {}, {}
+    needs_attention = False
+
+    try:
+        wm_ctx = env.mount(a.device, write=mount_write)
+        with wm_ctx as wm:
+            cur_inst_id = getattr(wm, "installation_id", None) or getattr(wm, "volume_uuid", None)
+            prev_inst_id = state.get("installation_id")
+            installation_changed = (prev_inst_id is not None and cur_inst_id is not None
+                                    and prev_inst_id != cur_inst_id)
+            if prev_inst_id is None and cur_inst_id is not None and not inspect_only:
+                state["installation_id"] = cur_inst_id
+
+            clean_hive = hive_is_clean(wm.hive)
+            wkeys, winvalid, cs, hive_ok = windows_keys(env, wm.hive)
+            hive_usable = bool(cs and hive_ok)
+            win_trusted = clean_hive and hive_usable
+
+            if not installation_changed:
+                _reconcile_v2_candidates(state, state_meta["v2_baselines"], lkeys, wkeys, win_trusted)
+
+            devices = state.setdefault("devices", {})
+            state_adapters = {sid.split("/", 1)[0] for sid in devices}
+            all_adapters = sorted(set(wkeys) | set(lkeys) | set(linvalid) | set(winvalid) | state_adapters)
+            pushes = []
+
+            for adapter in all_adapters:
+                if (adapter not in lkeys and adapter not in linvalid and adapter not in state_adapters
+                        and not os.path.isdir(os.path.join(env.bt_dir, adapter))):
+                    continue
+                wd, ld = wkeys.get(adapter, {}), lkeys.get(adapter, {})
+                winv, linv = winvalid.get(adapter, set()), linvalid.get(adapter, set())
+                sdevs = {sid.split("/", 1)[1] for sid in devices if sid.startswith(adapter + "/")}
+                for dev in sorted(set(wd) | set(ld) | winv | linv | sdevs):
+                    sid = f"{adapter}/{dev}"
+                    name = device_name(env, adapter, dev)
+                    ds = devices.setdefault(sid, {"baseline": None, "pending": None})
+                    ds.setdefault("baseline", None)
+                    ds.setdefault("pending", None)
+                    w, l = wd.get(dev), ld.get(dev)
+                    snap = state.get("session_snapshot", {}).get(sid)
+                    dec = decide_device(
+                        sid=sid, w=w, l=l,
+                        w_invalid=(dev in winv), l_invalid=(dev in linv),
+                        win_trusted=win_trusted, clean_hive=clean_hive, hive_usable=hive_usable,
+                        installation_changed=installation_changed,
+                        cur_boot_id=cur_boot_id, is_boot_run=is_boot_run,
+                        cur_inst_id=cur_inst_id, ds=ds, snap=snap,
+                        top_write_intent=state.get("write_intent"), create=a.create,
+                    )
+                    act = dec["action"]
+
                     if a.status:
-                        log(f"{name:<22} {dev}  paired in Windows only")
-                    elif a.create:
+                        status_msg = {
+                            "in_sync": "in sync",
+                            "pull": "Windows is newer -> will copy to Ubuntu",
+                            "push": "Ubuntu is newer -> will copy to Windows",
+                            "create": "Windows only -> will add to Ubuntu",
+                            "missing": dec["reason"],
+                            "needs_attention": f"needs attention ({dec['reason']})",
+                            "blocked_intent": f"blocked ({dec['reason']})",
+                            "deferred_dirty": f"deferred ({dec['reason']})",
+                        }[act]
+                        log(f"{name:<22} {dev}  {status_msg}")
+                        continue
+
+                    if not inspect_only:
+                        _record_pre_reconciliation(
+                            ds, w, l, (dev in winv), (dev in linv),
+                            clean_hive, hive_usable, True, cur_boot_id, env.now(),
+                        )
+                        if dec.get("invalidate_pending"):
+                            ds["pending"] = None
+
+                    if act == "in_sync":
+                        if not inspect_only:
+                            ds["baseline"] = w
+                            ds["last_synced_at"] = env.now()
+                            if dec.get("clear_pending"):
+                                ds["pending"] = None
+                            ds["outcome"] = "in_sync"
+                    elif act == "create":
                         log(f"{name:<22} {dev}  Windows only -> adding to Ubuntu")
                         if not a.dry_run and write_linux_key(env, adapter, dev, w, create=True):
-                            state[sid] = w; pulled += 1
-                    continue
-                if l and not w:
-                    if a.status:
-                        log(f"{name:<22} {dev}  paired in Ubuntu only (pair once in Windows to share it)")
-                    continue
-                d = decide(w, l, s)
-                if a.status:
-                    log(f"{name:<22} {dev}  " + {"same": "in sync",
-                        "pull": "Windows is newer -> will copy to Ubuntu",
-                        "push": "Ubuntu is newer -> will copy to Windows"}[d])
-                    continue
-                if d == "same":
-                    state[sid] = w
-                elif d == "pull":
-                    log(f"{name}: Windows has the newer pairing -> updating Ubuntu")
-                    if not a.dry_run and write_linux_key(env, adapter, dev, w):
-                        state[sid] = w; pulled += 1
-                elif d == "push":
-                    if a.pull_only:
-                        log(f"{name}: Ubuntu has the newer pairing (skipped: --pull-only)")
-                    else:
-                        log(f"{name}: Ubuntu has the newer pairing -> updating Windows")
-                        pushes.append((adapter, dev, l, sid))
-        if pushes and push_to_windows(env, wm, cs, [(ad, dv, k) for ad, dv, k, _ in pushes], a.dry_run):
-            if not a.dry_run:
-                for _, _, k, sid in pushes:
-                    state[sid] = k
+                            ds["baseline"] = w
+                            ds["pending"] = None
+                            ds["last_synced_at"] = env.now()
+                            ds["outcome"] = "in_sync"
+                            imported[sid] = w
+                            pulled += 1
+                    elif act == "pull":
+                        if dec.get("superseded_candidate"):
+                            log(f"{name}: Windows has a newer pairing since prior pending export -> updating Ubuntu (superseded candidate retained)")
+                        else:
+                            log(f"{name}: Windows has the newer pairing -> updating Ubuntu")
+                        if not a.dry_run:
+                            if write_linux_key(env, adapter, dev, w):
+                                ds["baseline"] = w
+                                ds["pending"] = None
+                                ds["last_synced_at"] = env.now()
+                                ds["outcome"] = "in_sync"
+                                if dec.get("superseded_candidate"):
+                                    sup = dec["superseded_candidate"]
+                                    ds["superseded_candidate"] = {
+                                        "key": sup,
+                                        "fingerprint": key_fingerprint(sup),
+                                        "source": "ubuntu",
+                                        "superseded_by": w,
+                                        "superseded_at": env.now(),
+                                        "boot_id": cur_boot_id,
+                                    }
+                                imported[sid] = w
+                                pulled += 1
+                            else:
+                                ds["pending"] = _make_pending(
+                                    "pull", w, l, cur_boot_id, env.now(), cur_inst_id,
+                                    dec["reason"], existing=ds.get("pending"),
+                                )
+                                ds["outcome"] = "pending_pull"
+                    elif act == "push":
+                        if a.pull_only:
+                            log(f"{name}: Ubuntu has the newer pairing (skipped: --pull-only)")
+                            if not inspect_only:
+                                ds["pending"] = _make_pending(
+                                    "push", l, w, cur_boot_id, env.now(), cur_inst_id,
+                                    "pull-only", existing=ds.get("pending"),
+                                )
+                                ds["outcome"] = "pending_push"
+                        else:
+                            log(f"{name}: Ubuntu has the newer pairing -> updating Windows")
+                            pushes.append((adapter, dev, l, w, sid, dec["reason"]))
+                    elif act == "deferred_dirty":
+                        log(f"{name}: Windows registry was not shut down cleanly — not touching it, will retry next run")
+                        if not inspect_only:
+                            if dec.get("plan_push"):
+                                src_k, tgt_k = dec["plan_push"]
+                                ds["pending"] = _make_pending(
+                                    "push", src_k, tgt_k, cur_boot_id, env.now(), cur_inst_id,
+                                    dec["reason"], existing=ds.get("pending"),
+                                )
+                            ds["outcome"] = "pending_push" if ds.get("pending") else "deferred_dirty"
+                    elif act == "missing":
+                        log(f"{name}: {dec['reason']} — leaving unchanged")
+                        if not inspect_only:
+                            ds["outcome"] = "missing"
+                    elif act in ("needs_attention", "blocked_intent"):
+                        log(f"{name}: {act.replace('_', ' ')} ({dec['reason']}) — no changes made")
+                        needs_attention = True
+                        if not inspect_only:
+                            ds["outcome"] = act
 
-    if a.status or a.dry_run:
-        return 0
-    save_state(env, state)
+            if pushes:
+                ok_push = push_to_windows(env, wm, cs, [(ad, dv, k) for ad, dv, k, _, _, _ in pushes], a.dry_run)
+                if not a.dry_run:
+                    for _, _, k, target_w, sid, reason in pushes:
+                        ds = devices[sid]
+                        if ok_push:
+                            ds["baseline"] = k
+                            ds["pending"] = None
+                            ds["last_synced_at"] = env.now()
+                            ds["outcome"] = "in_sync"
+                            pushed[sid] = k
+                        else:
+                            ds["pending"] = _make_pending(
+                                "push", k, target_w, cur_boot_id, env.now(), cur_inst_id,
+                                reason, existing=ds.get("pending"),
+                            )
+                            ds["outcome"] = "pending_push"
+
+        if inspect_only:
+            return 0
+        _update_session_snapshots(state, is_boot_run, cur_boot_id, env.now(),
+                                  lkeys, wkeys, win_trusted, imported, pushed)
+        state["last_outcome"] = "needs_attention" if needs_attention else "complete"
+        save_state(env, state)
+    except SystemExit:
+        if not inspect_only and is_boot_run:
+            _reconcile_v2_candidates(state, state_meta["v2_baselines"], lkeys, {}, False)
+            devices = state.setdefault("devices", {})
+            for sid, l in _flat_keys(lkeys).items():
+                ds = devices.setdefault(sid, {"baseline": None, "pending": None})
+                ds.setdefault("baseline", None)
+                ds.setdefault("pending", None)
+                _record_pre_reconciliation(ds, None, l, False, False, False, False, False, cur_boot_id, env.now())
+            _update_session_snapshots(state, True, cur_boot_id, env.now(), lkeys, {}, False, {}, {})
+            state["last_outcome"] = "windows_unavailable"
+            save_state(env, state)
+        raise
+
     if pulled and not a.no_restart and env.bluez.is_active():
         log("restarting bluetooth so Ubuntu uses the new keys")
         env.bluez.restart()
     log("sync complete")
-    return 0
+    return 1 if needs_attention else 0
 
 
 

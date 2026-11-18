@@ -68,6 +68,7 @@ class FakeMount:
         self.sb, self.device, self.write = sandbox, device, write
         self.hive = sandbox.hive
         self.writable = write and sandbox.volume_writable
+        self.installation_id = sandbox.installation_id
 
     def __enter__(self):
         if not self.sb.windows_present:
@@ -102,6 +103,8 @@ class Sandbox:
         self.windows_present = True
         self.volume_writable = True
         self.bluez_running = True
+        self.boot_id = "00000000-0000-0000-0000-000000000000"
+        self.installation_id = None
         self.bluez_actions, self.mounts, self.log = [], [], []
         self.clock = 1_700_000_000
         self.windows_hive()
@@ -120,7 +123,31 @@ class Sandbox:
             f.write(f"[General]\nName={name}\nTrusted=true\nBlocked=false\n\n"
                     f"[LinkKey]\nKey={key}\nType={key_type}\nPINLength=0\n")
 
-    def baseline(self, key, device=DEVICE, adapter=ADAPTER):
+    def baseline(self, key, device=DEVICE, adapter=ADAPTER, boot_id=None):
+        os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+        import json
+        sid = f"{adapter}/{device}"
+        st = {
+            "version": 4,
+            "installation_id": self.installation_id,
+            "boot_id": boot_id,
+            "session_snapshot": {},
+            "devices": {sid: {"baseline": key, "pending": None}},
+            "write_intent": None,
+            "last_outcome": None,
+        }
+        if boot_id is not None:
+            st["session_snapshot"][sid] = {
+                "boot_ubuntu_key": key,
+                "expected_ubuntu_key": key,
+                "ubuntu_key": key,
+                "windows_key": key,
+                "recorded_at": self.clock,
+            }
+        with open(os.path.join(self.state_dir, "state.json"), "w") as f:
+            json.dump(st, f)
+
+    def v2_baseline(self, key, device=DEVICE, adapter=ADAPTER):
         os.makedirs(self.state_dir, exist_ok=True)
         import json
         with open(os.path.join(self.state_dir, "state.json"), "w") as f:
@@ -189,7 +216,7 @@ class Sandbox:
             mount=lambda device, write: FakeMount(self, device, write),
             bluez=FakeBlueZ(self),
             now=lambda: self.clock,
-            boot_id=lambda: "00000000-0000-0000-0000-000000000000",
+            boot_id=lambda: self.boot_id,
             probe=probe,
             log=self.log.append)
 
