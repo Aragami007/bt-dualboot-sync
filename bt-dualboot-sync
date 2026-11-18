@@ -32,10 +32,11 @@ Runs automatically at every Ubuntu boot and shutdown (systemd). Manual use, as r
   bt-dualboot-sync --boot          systemd boot lifecycle run (10s default budget)
   bt-dualboot-sync --shutdown      systemd shutdown lifecycle run (10s default budget)
   bt-dualboot-sync --pairing-trigger  one-shot pairing trigger sync (implies --no-restart; 10s default budget)
+  bt-dualboot-sync --retry-pending    one-shot scheduled retry for pending sync (10s default budget)
   bt-dualboot-sync --watch-pairing    sleeping inotify pairing watcher daemon
   bt-dualboot-sync --install-init  migrate v2 state, preserve backups/settings, record Windows selection
 """
-import argparse, contextlib, ctypes, errno, fcntl, glob, hashlib, json, math, os, re, select, shutil, signal, stat, struct, subprocess, sys, tempfile, time
+import argparse, contextlib, ctypes, errno, fcntl, glob, hashlib, json, math, os, random, re, select, shutil, signal, stat, struct, subprocess, sys, tempfile, time
 from dataclasses import dataclass, replace
 from typing import Callable
 
@@ -60,6 +61,9 @@ COMMIT_DEADLINE_RESERVE_SECONDS = 2.0
 DEFAULT_PAIRING_SETTLE_SECONDS = 1.5
 DEFAULT_MAX_COALESCE_SECONDS = 10.0
 DEFAULT_MAX_PARTIAL_RETRIES = 3
+RETRY_BACKOFF_SECONDS = (5, 30, 120, 600)
+RETRY_MAX_JITTER_SECONDS = 60.0
+RETRY_UNIT_NAME = "bt-dualboot-sync-retry"
 IN_MODIFY = 0x00000002
 IN_ATTRIB = 0x00000004
 IN_CLOSE_WRITE = 0x00000008
@@ -94,6 +98,7 @@ INCOMPLETE_INTENT_STATUSES = frozenset({
     "pending_write", "written_unverified", "needs_attention",
     "in_progress", "incomplete", "writing", "unverified",
 })
+RECOVERABLE_INTENT_STATUSES = INCOMPLETE_INTENT_STATUSES - {"needs_attention"}
 SID_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}/[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 KEY_RE = re.compile(r"^[0-9A-Fa-f]{32}$")
@@ -195,6 +200,64 @@ class Bluez:
     def restart(self):
         self.stop()
         self.start()
+
+
+class SystemdRetryScheduler:
+    """Non-overlapping one-shot systemd-run timer for pending retries."""
+
+    def __init__(self, run_fn=None, exec_path=None, bt_dir=None, state_dir=None):
+        self._run = run_fn or run
+        self._exec_path = exec_path or os.path.realpath(__file__)
+        self._bt_dir = bt_dir
+        self._state_dir = state_dir
+
+    def _stop_unit(self, unit_base):
+        self._run(["systemctl", "stop", f"{unit_base}.timer"], check=False, timeout=CLEANUP_CMD_TIMEOUT)
+        self._run(
+            ["systemctl", "reset-failed", f"{unit_base}.timer", f"{unit_base}.service"],
+            check=False,
+            timeout=CLEANUP_CMD_TIMEOUT,
+        )
+
+    def cancel(self):
+        self._stop_unit(RETRY_UNIT_NAME)
+        self._stop_unit(f"{RETRY_UNIT_NAME}-next")
+
+    def schedule(self, delay_seconds):
+        self.cancel()
+        sec = float(delay_seconds)
+        if sec <= 1.0:
+            delay_val = max(1, int(math.ceil(sec)))
+        else:
+            delay_val = round(sec, 3)
+            if isinstance(delay_val, float) and delay_val.is_integer():
+                delay_val = int(delay_val)
+        target_args = [self._exec_path, "--retry-pending"]
+        if self._bt_dir and self._bt_dir != BT_DIR:
+            target_args.extend(["--bt-dir", self._bt_dir])
+        if self._state_dir and self._state_dir != STATE_DIR:
+            target_args.extend(["--state-dir", self._state_dir])
+
+        for unit_name in (RETRY_UNIT_NAME, f"{RETRY_UNIT_NAME}-next"):
+            cmd = [
+                "systemd-run",
+                f"--on-active={delay_val}s",
+                f"--unit={unit_name}",
+                "--collect",
+                "--quiet",
+                "--description=bt-dualboot-sync pending retry",
+                "-p",
+                "SuccessExitStatus=0 1 2 3",
+                *target_args,
+            ]
+            res = self._run(cmd, check=False, timeout=CLEANUP_CMD_TIMEOUT)
+            if res.returncode == 0:
+                return True
+        return False
+
+
+def _default_retry_jitter():
+    return random.SystemRandom().random()
 
 
 def boot_id():
@@ -353,6 +416,8 @@ class Env:
     now:     seconds since the epoch.   boot_id: kernel boot identifier.
     probe:   connection probe (adapter, device).   log: receives each message line.
     lock:    context manager factory lock(state_dir) for exclusive sync locking.
+    retry_scheduler: object with schedule(delay_seconds) and cancel() for one-shot retries.
+    retry_jitter:    callable returning float in [0.0, 1.0) for retry cap jitter.
     """
     bt_dir: str
     state_dir: str
@@ -365,6 +430,8 @@ class Env:
     log: Callable
     discover_volumes: Callable = None
     lock: Callable = None
+    retry_scheduler: object = None
+    retry_jitter: Callable = None
 
     @property
     def state_file(self):
@@ -383,7 +450,9 @@ def real_env(bt_dir=None, state_dir=None):
     return Env(bt_dir=bt_dir or BT_DIR, state_dir=state_dir or STATE_DIR, run=run,
                mount=WindowsMount, bluez=Bluez(), now=time.time, boot_id=boot_id,
                probe=probe_connection, log=log, discover_volumes=discover_volumes,
-               lock=exclusive_sync_lock)
+               lock=exclusive_sync_lock,
+               retry_scheduler=SystemdRetryScheduler(run_fn=run, bt_dir=bt_dir, state_dir=state_dir),
+               retry_jitter=_default_retry_jitter)
 
 
 def mac_colon(raw):
@@ -1730,6 +1799,7 @@ def new_v4_state():
         "write_intent": None,
         "last_outcome": None,
         "last_successful_sync_at": None,
+        "retry": None,
     }
 
 
@@ -1750,6 +1820,26 @@ def _is_valid_v4_state(data):
     wi = data.get("write_intent")
     if wi is not None and not isinstance(wi, dict):
         return False
+    rt = data.get("retry")
+    if rt is not None:
+        if not isinstance(rt, dict):
+            return False
+        ac = rt.get("attempt_count")
+        bi = rt.get("backoff_index")
+        if isinstance(ac, bool) or not isinstance(ac, int) or ac < 0:
+            return False
+        if isinstance(bi, bool) or not isinstance(bi, int) or bi < 0:
+            return False
+        nra = rt.get("next_retry_at")
+        if nra is not None and (isinstance(nra, bool) or not isinstance(nra, (int, float))):
+            return False
+        dly = rt.get("delay_seconds")
+        if dly is not None and (isinstance(dly, bool) or not isinstance(dly, (int, float)) or dly < 0):
+            return False
+        if rt.get("reason") is not None and not isinstance(rt.get("reason"), str):
+            return False
+        if not isinstance(rt.get("scheduled"), bool):
+            return False
     devs = data.get("devices")
     snaps = data.get("session_snapshot")
     if not isinstance(devs, dict) or not isinstance(snaps, dict):
@@ -2061,6 +2151,8 @@ def parse_args(argv):
     lc.add_argument("--shutdown", action="store_true", help="Shutdown lifecycle run (after BlueZ; 10s default budget)")
     lc.add_argument("--pairing-trigger", action="store_true",
                     help="One-shot pairing-trigger synchronization (implies --no-restart; 10s default budget)")
+    lc.add_argument("--retry-pending", action="store_true",
+                    help="One-shot scheduled retry for pending synchronization (implies --no-restart; 10s default budget)")
     lc.add_argument("--watch-pairing", action="store_true",
                     help="Run sleeping inotify pairing watcher daemon")
     ap.add_argument("--settle-seconds", type=float, default=DEFAULT_PAIRING_SETTLE_SECONDS,
@@ -2070,7 +2162,7 @@ def parse_args(argv):
     ap.add_argument("--state-dir", default=None,
                     help="Override state directory (default: /var/lib/bt-dualboot-sync)")
     ap.add_argument("--budget-seconds", type=float, default=None,
-                    help="Attempt time budget in seconds (defaults to 10.0 for --boot/--shutdown/--pairing-trigger)")
+                    help="Attempt time budget in seconds (defaults to 10.0 for --boot/--shutdown/--pairing-trigger/--retry-pending)")
     ap.add_argument("--install-init", action="store_true",
                     help="Initialize/upgrade state, clear uninstall skip-stop flag, and record Windows selection")
     ap.add_argument("--create", action="store_true")
@@ -2236,6 +2328,7 @@ def _apply_linux_updates(a, env, state, devices, linux_updates, lsnaps, cur_boot
         or getattr(a, "shutdown", False)
         or getattr(a, "install_init", False)
         or getattr(a, "pairing_trigger", False)
+        or getattr(a, "retry_pending", False)
     )
     if effective_no_restart and env.bluez.is_active():
         for adapter, dev, w, l, sid, dec, ble_present, is_create in linux_updates:
@@ -2663,7 +2756,12 @@ def _resolve_attempt_budget(a, env):
             env.log(f"error: --budget-seconds must be finite and > 0 (got {raw_budget!r})")
             return None, False
         return AttemptBudget(env.now, budget_seconds), True
-    if getattr(a, "boot", False) or getattr(a, "shutdown", False) or getattr(a, "pairing_trigger", False):
+    if (
+        getattr(a, "boot", False)
+        or getattr(a, "shutdown", False)
+        or getattr(a, "pairing_trigger", False)
+        or getattr(a, "retry_pending", False)
+    ):
         return AttemptBudget(env.now, LIFECYCLE_BUDGET_SECONDS), True
     return AttemptBudget(env.now, None), True
 
@@ -2737,7 +2835,8 @@ def _validate_mode_args(a, log):
     token = getattr(a, "preview_token", None)
     exp_src = getattr(a, "expected_source", None)
     exp_tgt = getattr(a, "expected_target", None)
-    if getattr(a, "pairing_trigger", False):
+    if getattr(a, "pairing_trigger", False) or getattr(a, "retry_pending", False):
+        mode_name = "--pairing-trigger" if getattr(a, "pairing_trigger", False) else "--retry-pending"
         bad_trigger = [
             flag for flag, active in (
                 ("--status", a.status),
@@ -2749,7 +2848,7 @@ def _validate_mode_args(a, log):
             ) if active
         ]
         if bad_trigger:
-            log(f"error: --pairing-trigger cannot be combined with {', '.join(bad_trigger)}")
+            log(f"error: {mode_name} cannot be combined with {', '.join(bad_trigger)}")
             return False
     if choose and probe:
         log("error: --choose and --probe cannot be combined")
@@ -2762,6 +2861,7 @@ def _validate_mode_args(a, log):
                 ("--boot", a.boot),
                 ("--shutdown", a.shutdown),
                 ("--pairing-trigger", getattr(a, "pairing_trigger", False)),
+                ("--retry-pending", getattr(a, "retry_pending", False)),
                 ("--install-init", a.install_init),
                 ("--create", a.create),
                 ("--set-pull-only", a.set_pull_only),
@@ -2785,6 +2885,7 @@ def _validate_mode_args(a, log):
             ("--boot", a.boot),
             ("--shutdown", a.shutdown),
             ("--pairing-trigger", getattr(a, "pairing_trigger", False)),
+            ("--retry-pending", getattr(a, "retry_pending", False)),
             ("--install-init", a.install_init),
             ("--create", a.create),
             ("--set-pull-only", a.set_pull_only),
@@ -3006,6 +3107,8 @@ def _execute_probe(a, env, state, lkeys, linvalid, lble, wkeys, winvalid, wble,
         )
 
     state["last_outcome"] = "needs_attention" if unresolved else "complete"
+    if unresolved:
+        _cancel_retry(env, state=state, save=False)
     save_state(env, state)
     cat = "needs_attention" if unresolved else "complete"
     log(f"exit category: {cat}")
@@ -3045,6 +3148,7 @@ def _execute_choose(a, env, wm, state, lkeys, linvalid, lble, wkeys, winvalid, w
         if not preview_only:
             ds["outcome"] = "needs_attention" if cat == "needs_attention" else cat
             state["last_outcome"] = cat
+            _cancel_retry(env, state=state, save=False)
             save_state(env, state)
         log(f"exit category: {cat}")
         return exit_code
@@ -3127,6 +3231,11 @@ def _execute_choose(a, env, wm, state, lkeys, linvalid, lble, wkeys, winvalid, w
         if not any(d.get("pending") or d.get("outcome") in ("needs_attention", "blocked_intent") for d in devices.values()):
             state["last_successful_sync_at"] = env.now()
             state["last_outcome"] = "complete"
+        _update_retry_state(
+            env, a, state, cur_boot_id, effective_pull_only,
+            needs_attention=any(d.get("outcome") in ("needs_attention", "blocked_intent") for d in devices.values()),
+            save=False,
+        )
         save_state(env, state)
         log("exit category: complete")
         return EXIT_COMPLETE
@@ -3166,6 +3275,7 @@ def _execute_choose(a, env, wm, state, lkeys, linvalid, lble, wkeys, winvalid, w
             else:
                 ds["outcome"] = "needs_attention"
             state["last_outcome"] = "needs_attention"
+            _cancel_retry(env, state=state, save=False)
             save_state(env, state)
             log("exit category: needs_attention")
             return EXIT_NEEDS_ATTENTION
@@ -3194,6 +3304,7 @@ def _execute_choose(a, env, wm, state, lkeys, linvalid, lble, wkeys, winvalid, w
                 ds["pending"] = None
                 ds["outcome"] = "needs_attention"
             state["last_outcome"] = "needs_attention"
+            _cancel_retry(env, state=state, save=False)
             save_state(env, state)
             log("exit category: needs_attention")
             return EXIT_NEEDS_ATTENTION
@@ -3216,11 +3327,181 @@ def _execute_choose(a, env, wm, state, lkeys, linvalid, lble, wkeys, winvalid, w
         exit_cat = "complete"
         state["last_successful_sync_at"] = env.now()
     state["last_outcome"] = exit_cat
+    _update_retry_state(
+        env, a, state, cur_boot_id, effective_pull_only,
+        needs_attention=has_attention, save=False,
+    )
     if os.path.lexists(env.backup_dir) and not os.path.islink(env.backup_dir):
         _prune_linux_backups(env.backup_dir, _collect_protected_backups(state))
     save_state(env, state)
     log(f"choose complete: {name} ({sid}) resolved from {source} (exit category: {exit_cat})")
     return EXIT_COMPLETE
+
+
+def _is_bitlocker_error(msg):
+    return "bitlocker-encrypted" in (msg or "").lower()
+
+
+def _compute_retry_delay(backoff_index, jitter_fn=None):
+    idx = max(0, min(int(backoff_index), len(RETRY_BACKOFF_SECONDS) - 1))
+    base = float(RETRY_BACKOFF_SECONDS[idx])
+    if idx < len(RETRY_BACKOFF_SECONDS) - 1:
+        return base
+    raw_jitter = 0.0
+    if callable(jitter_fn):
+        try:
+            raw_jitter = float(jitter_fn())
+        except (TypeError, ValueError):
+            raw_jitter = 0.0
+    if not math.isfinite(raw_jitter):
+        raw_jitter = 0.0
+    clamped = max(0.0, min(1.0, raw_jitter))
+    return base + round(clamped * RETRY_MAX_JITTER_SECONDS, 3)
+
+
+def _collect_retryable_pending(state, effective_pull_only):
+    items = []
+    reasons = []
+    devices = state.get("devices") or {}
+    for sid, ds in sorted(devices.items()):
+        if not isinstance(ds, dict):
+            continue
+        if ds.get("outcome") in ("needs_attention", "blocked_intent"):
+            continue
+        pend = ds.get("pending")
+        if isinstance(pend, dict):
+            direction = pend.get("direction")
+            if direction == "push" and effective_pull_only:
+                continue
+            items.append((sid, direction, pend.get("source_key"), pend.get("target_key")))
+            if pend.get("reason"):
+                reasons.append(pend["reason"])
+    wi = state.get("write_intent")
+    if isinstance(wi, dict) and wi.get("status") in RECOVERABLE_INTENT_STATUSES and not effective_pull_only:
+        items.append(("__write_intent__", "recover", wi.get("intent_id"), wi.get("status")))
+        reasons.append(f"write_intent recovery ({wi.get('status')})")
+    return items, (reasons[0] if reasons else "pending synchronization")
+
+
+def _has_unpersisted_ubuntu_pairing_change(state, lkeys):
+    devices = state.get("devices") or {}
+    snaps = state.get("session_snapshot") or {}
+    for sid, l in _flat_keys(lkeys).items():
+        if _intent_blocks_device(state.get("write_intent"), sid):
+            continue
+        ds = devices.get(sid) or {}
+        if ds.get("outcome") in ("needs_attention", "blocked_intent"):
+            continue
+        baseline = ds.get("baseline")
+        snap = snaps.get(sid) or {}
+        exp_ubu = snap.get("expected_ubuntu_key", snap.get("ubuntu_key"))
+        if baseline and l != baseline:
+            return True
+        if exp_ubu and l != exp_ubu:
+            return True
+    return False
+
+
+def _cancel_retry(env, state=None, save=False, always_cancel=False):
+    had_retry = isinstance(state, dict) and state.get("retry") is not None
+    sched = getattr(env, "retry_scheduler", None)
+    if sched is not None and (always_cancel or had_retry or state is None):
+        sched.cancel()
+    if isinstance(state, dict):
+        state["retry"] = None
+        if save and had_retry:
+            save_state(env, state)
+
+
+def _update_retry_state(env, a, state, cur_boot_id, effective_pull_only,
+                        needs_attention=False, settings_err=False, permanent_error=False,
+                        force_reason=None, save=False):
+    always_cancel = bool(getattr(a, "retry_pending", False) or getattr(a, "pairing_trigger", False))
+    if needs_attention or settings_err or permanent_error:
+        _cancel_retry(env, state=state, save=save, always_cancel=always_cancel)
+        return False
+
+    items, default_reason = _collect_retryable_pending(state, effective_pull_only)
+    if not items:
+        _cancel_retry(env, state=state, save=save, always_cancel=always_cancel)
+        return False
+
+    sig = [list(x) for x in items]
+    prev = state.get("retry") if isinstance(state.get("retry"), dict) else None
+    if prev is None:
+        backoff_index = 0
+        attempt_count = 1
+    elif getattr(a, "pairing_trigger", False) and prev.get("pending_signature") != sig:
+        backoff_index = 0
+        attempt_count = 1
+    else:
+        backoff_index = min(int(prev.get("backoff_index", 0)) + 1, len(RETRY_BACKOFF_SECONDS) - 1)
+        attempt_count = int(prev.get("attempt_count", 0)) + 1
+
+    delay = _compute_retry_delay(backoff_index, getattr(env, "retry_jitter", None))
+    now_ts = env.now()
+    reason = force_reason or default_reason
+    sched = getattr(env, "retry_scheduler", None)
+    scheduled = False
+    if sched is not None:
+        res = sched.schedule(delay)
+        scheduled = (res is not False)
+        if not scheduled:
+            env.log("warning: failed to schedule one-shot retry timer")
+
+    device_hint = getattr(a, "device", None) or (prev.get("device") if prev else None)
+    retry_rec = {
+        "attempt_count": attempt_count,
+        "backoff_index": backoff_index,
+        "delay_seconds": delay,
+        "next_retry_at": now_ts + delay,
+        "scheduled_at": now_ts,
+        "reason": reason,
+        "scheduled": scheduled,
+        "boot_id": cur_boot_id,
+        "pending_signature": sig,
+    }
+    if device_hint:
+        retry_rec["device"] = device_hint
+    state["retry"] = retry_rec
+    if save:
+        save_state(env, state)
+    env.log(f"scheduled one-shot pending retry in {delay:g}s (attempt {attempt_count}, reason: {reason})")
+    return True
+
+
+def _schedule_busy_retry(env, reason, backoff_index=0):
+    sched = getattr(env, "retry_scheduler", None)
+    if sched is None:
+        return None
+    delay = _compute_retry_delay(backoff_index, getattr(env, "retry_jitter", None))
+    sched.schedule(delay)
+    env.log(f"scheduled one-shot pending retry in {delay:g}s ({reason})")
+    return delay
+
+
+def _handle_busy_lock_retry(a, env):
+    sched = getattr(env, "retry_scheduler", None)
+    if sched is None:
+        return
+    try:
+        state, _meta = load_state(env)
+        settings, settings_err = load_settings(env)
+    except Exception:
+        state, settings, settings_err = new_v4_state(), {"pull_only": False}, None
+    effective_pull_only = bool(getattr(a, "pull_only", False) or settings.get("pull_only") or settings_err)
+    if settings_err:
+        return
+    prev = state.get("retry") if isinstance(state.get("retry"), dict) else None
+    items, _ = _collect_retryable_pending(state, effective_pull_only)
+    is_trigger = bool(getattr(a, "pairing_trigger", False))
+    is_retry = bool(getattr(a, "retry_pending", False))
+    if not (is_trigger or is_retry or prev is not None or items):
+        return
+    if prev is not None and not items and not is_trigger and not is_retry:
+        return
+    backoff_index = min(int(prev.get("backoff_index", 0)) + 1, len(RETRY_BACKOFF_SECONDS) - 1) if prev else 0
+    _schedule_busy_retry(env, "sync lock busy", backoff_index=backoff_index)
 
 
 def run_sync(a, env):
@@ -3239,10 +3520,16 @@ def run_sync(a, env):
     if getattr(a, "install_init", False) and inspect_only:
         log("error: --install-init cannot be combined with --status or --dry-run")
         return EXIT_ERROR
-    if getattr(a, "shutdown", False) or getattr(a, "pairing_trigger", False):
+    if getattr(a, "shutdown", False) or getattr(a, "pairing_trigger", False) or getattr(a, "retry_pending", False):
         skip_flag = os.path.join(env.state_dir, UNINSTALL_SKIP_STOP_FLAG)
         if os.path.lexists(skip_flag):
-            mode_label = "shutdown" if getattr(a, "shutdown", False) else "pairing-trigger"
+            if getattr(a, "shutdown", False):
+                mode_label = "shutdown"
+            elif getattr(a, "pairing_trigger", False):
+                mode_label = "pairing-trigger"
+            else:
+                mode_label = "retry-pending"
+                _cancel_retry(env, state=None, save=False, always_cancel=True)
             log(f"uninstall skip-stop flag present; skipping {mode_label} sync")
             return EXIT_COMPLETE
     budget, ok_budget = _resolve_attempt_budget(a, env)
@@ -3257,6 +3544,7 @@ def run_sync(a, env):
             return _run_sync_body(a, env, inspect_only=False, budget=budget)
     except SyncLockBusy as exc:
         log(f"busy: {exc}")
+        _handle_busy_lock_retry(a, env)
         log("exit category: busy")
         return EXIT_BUSY
     except OSError as exc:
@@ -3333,6 +3621,10 @@ def _run_sync_body(a, env, inspect_only, budget=None):
     if getattr(a, "set_pull_only", False) or getattr(a, "unset_pull_only", False):
         new_po = bool(a.set_pull_only)
         save_settings(env, {"pull_only": new_po})
+        if new_po:
+            st_cur, st_meta = load_state(env)
+            if st_meta["kind"] == "ok" and not _collect_retryable_pending(st_cur, effective_pull_only=True)[0]:
+                _cancel_retry(env, state=st_cur, save=True, always_cancel=True)
         log(f"persistent pull-only mode {'enabled' if new_po else 'disabled'}")
         return EXIT_COMPLETE
 
@@ -3380,6 +3672,20 @@ def _run_sync_body(a, env, inspect_only, budget=None):
         log("exit category: error")
         return EXIT_ERROR
     lsnaps = _snapshot_linux_records(env, lkeys, linvalid) if not inspect_only else {}
+    if not inspect_only and getattr(a, "retry_pending", False):
+        if settings_err:
+            _cancel_retry(env, state=state, save=True, always_cancel=True)
+            log("exit category: error")
+            return EXIT_ERROR
+        retry_items, _ = _collect_retryable_pending(state, effective_pull_only)
+        has_unpersisted = (not effective_pull_only) and _has_unpersisted_ubuntu_pairing_change(state, lkeys)
+        if not retry_items and not has_unpersisted:
+            _cancel_retry(env, state=state, save=True, always_cancel=True)
+            log("no pending retryable work; cancelled any scheduled retry (exit category: complete)")
+            return EXIT_COMPLETE
+        if not a.device and isinstance(state.get("retry"), dict) and state["retry"].get("device"):
+            a = argparse.Namespace(**vars(a))
+            a.device = state["retry"]["device"]
     pulled = 0
     imported, pushed = {}, {}
     needs_attention = False
@@ -3394,6 +3700,13 @@ def _run_sync_body(a, env, inspect_only, budget=None):
             _record_unavailable_pending_exports(
                 env, state, state_meta, lkeys, linvalid, cur_boot_id, "error",
                 "attempt budget exhausted before Windows scan",
+            )
+        if not inspect_only:
+            _update_retry_state(
+                env, a, state, cur_boot_id, effective_pull_only,
+                settings_err=bool(settings_err),
+                force_reason="attempt budget exhausted before Windows scan",
+                save=True,
             )
         log("exit category: error")
         return EXIT_ERROR
@@ -3410,6 +3723,16 @@ def _run_sync_body(a, env, inspect_only, budget=None):
             _record_unavailable_pending_exports(
                 env, state, state_meta, lkeys, linvalid, cur_boot_id, sel["exit_category"],
                 sel["error"] or "Windows volume unavailable",
+            )
+        if not inspect_only:
+            perm = (sel["exit_category"] == "needs_attention") or _is_bitlocker_error(sel.get("error"))
+            _update_retry_state(
+                env, a, state, cur_boot_id, effective_pull_only,
+                needs_attention=(sel["exit_category"] == "needs_attention"),
+                settings_err=bool(settings_err),
+                permanent_error=perm,
+                force_reason=sel.get("error") or "Windows volume unavailable",
+                save=True,
             )
         return EXIT_NEEDS_ATTENTION if sel["exit_category"] == "needs_attention" else EXIT_ERROR
 
@@ -3474,6 +3797,7 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                     if is_boot_run:
                         _update_session_snapshots(state, True, cur_boot_id, env.now(), lkeys, {}, False, {}, {})
                     state["last_outcome"] = "error"
+                    _cancel_retry(env, state=state, save=False)
                     save_state(env, state)
                 if a.status:
                     log(f"Last successful sync: {_format_timestamp(state.get('last_successful_sync_at'))}")
@@ -3725,6 +4049,13 @@ def _run_sync_body(a, env, inspect_only, budget=None):
 
         if a.status:
             log(f"Last successful sync: {_format_timestamp(state.get('last_successful_sync_at'))}")
+            rt = state.get("retry")
+            if isinstance(rt, dict) and rt.get("scheduled"):
+                log(
+                    f"Pending retry: attempt {rt.get('attempt_count', 1)}, "
+                    f"next at {_format_timestamp(rt.get('next_retry_at'))} "
+                    f"({rt.get('reason') or 'pending'})"
+                )
             if settings_err:
                 cat = "error"
             elif needs_attention:
@@ -3779,6 +4110,12 @@ def _run_sync_body(a, env, inspect_only, budget=None):
             exit_cat = "complete"
             state["last_successful_sync_at"] = env.now()
         state["last_outcome"] = exit_cat
+        _update_retry_state(
+            env, a, state, cur_boot_id, effective_pull_only,
+            needs_attention=needs_attention,
+            settings_err=bool(settings_err),
+            save=False,
+        )
         if os.path.lexists(env.backup_dir) and not os.path.islink(env.backup_dir):
             _prune_linux_backups(env.backup_dir, _collect_protected_backups(state))
         save_state(env, state)
@@ -3791,18 +4128,41 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                 env, state, state_meta, lkeys, linvalid, cur_boot_id, "error",
                 f"Windows access timed out ({exc})",
             )
+        if not inspect_only:
+            _update_retry_state(
+                env, a, state, cur_boot_id, effective_pull_only,
+                settings_err=bool(settings_err),
+                force_reason=f"Windows access timed out ({exc})",
+                save=True,
+            )
         log("exit category: error")
         return EXIT_ERROR
     except SystemExit as exc:
+        is_bl = _is_bitlocker_error(str(exc))
+        is_trigger_or_retry = bool(getattr(a, "pairing_trigger", False) or getattr(a, "retry_pending", False))
         if not inspect_only and is_boot_run:
             _record_unavailable_boot_observation(env, state, state_meta, lkeys, cur_boot_id, "error")
-        elif not inspect_only and getattr(a, "pairing_trigger", False):
+        elif not inspect_only and is_trigger_or_retry:
             _record_unavailable_pending_exports(
                 env, state, state_meta, lkeys, linvalid, cur_boot_id, "error",
                 str(exc) or "Windows partition unavailable",
             )
-        if getattr(a, "pairing_trigger", False):
-            log(f"error: Windows unavailable during pairing trigger ({exc}); durable pending export recorded")
+        if not inspect_only and (
+            is_boot_run
+            or is_trigger_or_retry
+            or state.get("retry") is not None
+            or _collect_retryable_pending(state, effective_pull_only)[0]
+        ):
+            _update_retry_state(
+                env, a, state, cur_boot_id, effective_pull_only,
+                settings_err=bool(settings_err),
+                permanent_error=is_bl,
+                force_reason=str(exc) or "Windows partition unavailable",
+                save=True,
+            )
+        if is_trigger_or_retry:
+            mode_label = "pairing trigger" if getattr(a, "pairing_trigger", False) else "retry-pending"
+            log(f"error: Windows unavailable during {mode_label} ({exc}); durable pending export recorded")
             log("exit category: error")
             return EXIT_ERROR
         raise
@@ -4287,8 +4647,11 @@ class PairingWatcher:
         rc = EXIT_COMPLETE
         if needs_sync:
             rc = self._invoke_trigger_sync()
-        for sid, key in keys_flat.items():
-            self.tracked_keys[sid] = key
+        if rc != EXIT_BUSY:
+            for sid, key in keys_flat.items():
+                self.tracked_keys[sid] = key
+        elif self.sync_fn is not None:
+            _schedule_busy_retry(self.env, "pairing-trigger busy lock")
         return rc
 
     def _arm_settle_timer(self, now, reset_partial=True):
@@ -4445,9 +4808,12 @@ class PairingWatcher:
         if not changed_sids:
             return
 
-        self._invoke_trigger_sync()
-        for sid, key in keys_flat.items():
-            self.tracked_keys[sid] = key
+        rc = self._invoke_trigger_sync()
+        if rc != EXIT_BUSY:
+            for sid, key in keys_flat.items():
+                self.tracked_keys[sid] = key
+        elif self.sync_fn is not None:
+            _schedule_busy_retry(self.env, "pairing-trigger busy lock")
 
     def start(self):
         self._sync_watches()

@@ -39,12 +39,20 @@ fi
 if [ -z "$ROOT_DIR" ] || [ -n "${BT_SYNC_SYSTEMCTL:-}" ]; then
     "$SYSTEMCTL" stop bt-dualboot-sync-trigger.service 2>/dev/null || true
     "$SYSTEMCTL" disable bt-dualboot-sync-trigger.service 2>/dev/null || true
+    "$SYSTEMCTL" stop bt-dualboot-sync-retry.timer 2>/dev/null || true
+    "$SYSTEMCTL" stop bt-dualboot-sync-retry.service 2>/dev/null || true
+    "$SYSTEMCTL" reset-failed bt-dualboot-sync-retry.timer bt-dualboot-sync-retry.service 2>/dev/null || true
+    "$SYSTEMCTL" stop bt-dualboot-sync-retry-next.timer 2>/dev/null || true
+    "$SYSTEMCTL" stop bt-dualboot-sync-retry-next.service 2>/dev/null || true
+    "$SYSTEMCTL" reset-failed bt-dualboot-sync-retry-next.timer bt-dualboot-sync-retry-next.service 2>/dev/null || true
     "$SYSTEMCTL" stop bt-dualboot-sync.service 2>/dev/null || true
     "$SYSTEMCTL" disable bt-dualboot-sync.service 2>/dev/null || true
 fi
 
 rm -f "$SYSTEMD_DIR/bt-dualboot-sync-trigger.service"
 rm -f "$SYSTEMD_DIR/bt-dualboot-sync.service"
+rm -f "$SYSTEMD_DIR/bt-dualboot-sync-retry.timer" "$SYSTEMD_DIR/bt-dualboot-sync-retry.service"
+rm -f "$SYSTEMD_DIR/bt-dualboot-sync-retry-next.timer" "$SYSTEMD_DIR/bt-dualboot-sync-retry-next.service"
 shopt -s nullglob
 for link in "$SYSTEMD_DIR"/*.wants/bt-dualboot-sync-trigger.service "$SYSTEMD_DIR"/*.wants/bt-dualboot-sync.service; do
     rm -f "$link"

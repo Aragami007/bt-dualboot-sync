@@ -166,6 +166,24 @@ class FakeBlueZ:
         self.sb.bluez_actions.append("restart")
 
 
+class FakeRetryScheduler:
+    """Records one-shot retry schedule/cancel calls without touching host systemd."""
+
+    def __init__(self, sandbox):
+        self.sb = sandbox
+
+    def schedule(self, delay_seconds):
+        self.sb.retry_events.append(("schedule", delay_seconds, self.sb.clock))
+        self.sb.scheduled_retries.append(delay_seconds)
+        self.sb.active_retry_delay = delay_seconds
+        return True
+
+    def cancel(self):
+        self.sb.retry_events.append(("cancel", None, self.sb.clock))
+        self.sb.retry_cancellations += 1
+        self.sb.active_retry_delay = None
+
+
 class Sandbox:
     def __init__(self, test, tool):
         self.tool = tool
@@ -193,6 +211,11 @@ class Sandbox:
         self.lock_fn = None
         self.probe_fn = None
         self.bluez_actions, self.mounts, self.log = [], [], []
+        self.retry_events, self.scheduled_retries = [], []
+        self.retry_cancellations = 0
+        self.active_retry_delay = None
+        self.retry_jitter_fn = lambda: 0.0
+        self.retry_scheduler = FakeRetryScheduler(self)
         self.clock = 1_700_000_000
         self.windows_hive()
 
@@ -307,6 +330,8 @@ class Sandbox:
             probe=self.probe_fn or default_probe,
             log=self.log.append,
             lock=self.lock_fn or (lambda sd: self.tool.exclusive_sync_lock(sd, timeout=self.lock_timeout)),
+            retry_scheduler=self.retry_scheduler,
+            retry_jitter=self.retry_jitter_fn,
         )
         if self.volumes is not None:
             kw["discover_volumes"] = lambda: [dict(v) for v in self.volumes]

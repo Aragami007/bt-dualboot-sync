@@ -567,6 +567,7 @@ class PackagingScriptsDisposableTests(unittest.TestCase):
         self.assertIn("--shutdown", help_res.stdout)
         self.assertIn("--watch-pairing", help_res.stdout)
         self.assertIn("--pairing-trigger", help_res.stdout)
+        self.assertIn("--retry-pending", help_res.stdout)
 
     def test_install_clears_skip_stop_runs_init_systemd_and_status(self):
         state_dir = os.path.join(self.destdir, "var/lib/bt-dualboot-sync")
@@ -624,6 +625,12 @@ class PackagingScriptsDisposableTests(unittest.TestCase):
             [
                 "stop bt-dualboot-sync-trigger.service",
                 "disable bt-dualboot-sync-trigger.service",
+                "stop bt-dualboot-sync-retry.timer",
+                "stop bt-dualboot-sync-retry.service",
+                "reset-failed bt-dualboot-sync-retry.timer bt-dualboot-sync-retry.service",
+                "stop bt-dualboot-sync-retry-next.timer",
+                "stop bt-dualboot-sync-retry-next.service",
+                "reset-failed bt-dualboot-sync-retry-next.timer bt-dualboot-sync-retry-next.service",
                 "stop bt-dualboot-sync.service",
                 "disable bt-dualboot-sync.service",
                 "daemon-reload",

@@ -74,7 +74,7 @@ systemctl status bt-dualboot-sync.service bt-dualboot-sync-trigger.service
 journalctl -u bt-dualboot-sync.service -u bt-dualboot-sync-trigger.service -b
 ```
 
-`active (exited)` is expected for the oneshot boot/shutdown service (`bt-dualboot-sync.service`) with `RemainAfterExit=yes`, while `bt-dualboot-sync-trigger.service` runs the sleeping `inotify` pairing watcher (`--watch-pairing`) that coalesces completed Ubuntu pairing changes and invokes `--pairing-trigger` without restarting Bluetooth (see `docs/pairing-trigger-spike.md`).
+`active (exited)` is expected for the oneshot boot/shutdown service (`bt-dualboot-sync.service`) with `RemainAfterExit=yes`, while `bt-dualboot-sync-trigger.service` runs the sleeping `inotify` pairing watcher (`--watch-pairing`) that coalesces completed Ubuntu pairing changes and invokes `--pairing-trigger` without restarting Bluetooth (see `docs/pairing-trigger-spike.md`). Transient failures with pending work schedule a bounded one-shot retry (`bt-dualboot-sync-retry` running `--retry-pending` at 5s, 30s, 2m, then 10m + jitter) via the shared sync engine and lock, cancelling immediately when complete, `needs_attention`, or blocked by pull-only mode; idle runs schedule nothing.
 
 ## How synchronization works
 
