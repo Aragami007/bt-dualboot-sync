@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""
+bt-dualboot-sync v2 — two-way Bluetooth pairing sync for a Windows + Ubuntu dual boot.
+
+The problem: a Bluetooth device remembers ONE pairing key per computer. Windows and
+Ubuntu share the same Bluetooth chip, so pairing in one OS silently breaks the other
+(`br-connection-key-missing`).
+
+What this does: compares the key each OS holds for every device and, using a small
+state file, works out which OS re-paired most recently. That key is copied to the
+other OS:
+  * Windows re-paired -> key copied into /var/lib/bluetooth (Ubuntu)
+  * Ubuntu re-paired  -> key written into the Windows registry (SYSTEM hive)
+
+Safety: every file changed is backed up first; the Windows hive is edited on a copy,
+verified, then put back; it is only written when Windows shut down cleanly (no Fast
+Startup / hibernation, hive not dirty) and only existing values are overwritten
+(reged -N), never new registry structure.
+
+Runs automatically at every Ubuntu boot and shutdown (systemd). Manual use, as root:
+  bt-dualboot-sync              two-way sync now
+  bt-dualboot-sync --status     show every device and which side is newer
+  bt-dualboot-sync --dry-run    show what would change, change nothing
+  bt-dualboot-sync --pull-only  only copy Windows -> Ubuntu (never write Windows)
+  bt-dualboot-sync --create     also add devices paired only in Windows to Ubuntu
+  bt-dualboot-sync --no-restart don't restart bluetooth.service after changing keys
+"""
+import argparse, glob, json, os, re, shutil, struct, subprocess, sys, tempfile, time
+
+BT_DIR = "/var/lib/bluetooth"
+STATE_DIR = "/var/lib/bt-dualboot-sync"
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+BACKUP_DIR = os.path.join(STATE_DIR, "backups")
+KEEP_HIVE_BACKUPS = 5
+PREFIX = "HKEY_LOCAL_MACHINE\\SYSTEM"
+TAG = "bt-dualboot-sync"
+
+
+def log(msg):
+    print(f"[{TAG}] {msg}", flush=True)
+
+
+def run(cmd, check=False, **kw):
+    return subprocess.run(cmd, check=check, text=True, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+
+
+def mac_colon(raw):
+    raw = raw.replace(":", "").upper()
+    return ":".join(raw[i:i + 2] for i in range(0, 12, 2))
+
+
+def mac_plain(mac):
+    return mac.replace(":", "").lower()
+
+
+# =============================================================== Windows side
+def ntfs_partitions():
+    out = run(["lsblk", "-rnpo", "NAME,FSTYPE,MOUNTPOINT"], check=True).stdout
+    parts = []
+    for line in out.splitlines():
+        f = line.split(" ")
+        if len(f) >= 2 and f[1] == "ntfs":
+            parts.append((f[0], f[2] if len(f) > 2 and f[2] else None))
+    return parts
+
+
+def find_hive(root):
+    for c in glob.glob(os.path.join(root, "[Ww]indows", "[Ss]ystem32", "[Cc]onfig", "SYSTEM")):
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+def mount_opts(mnt):
+    for line in open("/proc/mounts"):
+        f = line.split()
+        if len(f) > 3 and f[1].replace("\\040", " ") == mnt:
+            return f[3].split(",")
+    return []
+
+
+class WindowsMount:
+    """Find and mount the Windows partition. Read-only unless write=True."""
+
+    def __init__(self, device=None, write=False):
+        self.device, self.write = device, write
+        self.tmp = self.hive = None
+        self.writable = False
+
+    def __enter__(self):
+        cands = ntfs_partitions()
+        if self.device:
+            cands = [c for c in cands if c[0] == self.device] or [(self.device, None)]
+        for dev, mnt in cands:
+            if mnt:  # mounted by the user/desktop already: use as-is, never remount
+                h = find_hive(mnt)
+                if h:
+                    self.hive, self.writable = h, "rw" in mount_opts(mnt)
+                    return self
+                continue
+            tmp = tempfile.mkdtemp(prefix="btsync-win-")
+            mode = "rw" if self.write else "ro"
+            # No 'force': a hibernated / Fast-Startup / dirty volume refuses rw, which is what we want.
+            ok = any(run(["mount", *a, "-o", mode, dev, tmp]).returncode == 0
+                     for a in (["-t", "ntfs3"], ["-t", "ntfs-3g"], []))
+            if not ok and self.write:  # fall back to read-only so pulling still works
+                mode = "ro"
+                ok = any(run(["mount", *a, "-o", "ro", dev, tmp]).returncode == 0
+                         for a in (["-t", "ntfs3"], ["-t", "ntfs-3g"], []))
+            if not ok:
+                os.rmdir(tmp)
+                continue
+            h = find_hive(tmp)
+            if h:
+                self.tmp, self.hive = tmp, h
+                self.writable = "rw" in mount_opts(tmp)
+                return self
+            run(["umount", tmp]); os.rmdir(tmp)
+        raise SystemExit(f"[{TAG}] No readable Windows partition found (BitLocker?). Nothing changed.")
+
+    def __exit__(self, *a):
+        if self.tmp:
+            run(["sync"])
+            run(["umount", self.tmp])
+            try:
+                os.rmdir(self.tmp)
+            except OSError:
+                pass
+
+
+def reged_export(hive, key, out):
+    run(["reged", "-x", hive, PREFIX, key, out])
+    if os.path.isfile(out) and os.path.getsize(out) > 0:
+        return open(out, encoding="utf-8", errors="replace").read()
+    return ""
+
+
+def current_controlset(hive, td):
+    m = re.search(r'"Current"=dword:([0-9a-fA-F]{8})', reged_export(hive, "\\Select", os.path.join(td, "sel.reg")))
+    return f"ControlSet{int(m.group(1), 16):03d}" if m else "ControlSet001"
+
+
+def parse_reg(text):
+    """{adapter: {device: KEYHEX}} for classic BR/EDR link keys in a .reg export."""
+    text = re.sub(r"\\\r?\n\s*", "", text)
+    result, adapter = {}, None
+    sec_re = re.compile(r"^\[.*\\Keys\\([0-9a-fA-F]{12})\]$")
+    val_re = re.compile(r'^"([0-9a-fA-F]{12})"=hex:([0-9a-fA-F,\s]+)$')
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            m = sec_re.match(line)
+            adapter = mac_colon(m.group(1)) if m else None  # LE devices are deeper subkeys: skipped
+            continue
+        if adapter:
+            m = val_re.match(line)
+            if m:
+                b = [x for x in re.split(r"[,\s]+", m.group(2)) if x]
+                if len(b) == 16:
+                    result.setdefault(adapter, {})[mac_colon(m.group(1))] = "".join(b).upper()
+    return result
+
+
+def windows_keys(hive):
+    if not shutil.which("reged"):
+        raise SystemExit(f"[{TAG}] 'reged' missing — sudo apt install chntpw")
+    with tempfile.TemporaryDirectory() as td:
+        local = os.path.join(td, "SYSTEM")
+        shutil.copyfile(hive, local)
+        cs = current_controlset(local, td)
+        text = reged_export(local, f"\\{cs}\\Services\\BTHPORT\\Parameters\\Keys", os.path.join(td, "k.reg"))
+        return parse_reg(text), cs
+
+
+def hive_is_clean(path):
+    """Registry hive header: 'regf', primary seq @4, secondary seq @8. Equal = cleanly closed."""
+    with open(path, "rb") as f:
+        h = f.read(12)
+    if len(h) < 12 or h[:4] != b"regf":
+        return False
+    s1, s2 = struct.unpack_from("<II", h, 4)
+    return s1 == s2
+
+
+def push_to_windows(wm, cs, updates, dry_run):
+    """updates: list of (adapter, device, key). Returns True on verified success."""
+    if not wm.writable:
+        log("  Windows partition is not writable (Fast Startup/hibernation on, or mounted read-only) — will retry next run")
+        return False
+    if not hive_is_clean(wm.hive):
+        log("  Windows registry was not shut down cleanly — not touching it, will retry next run")
+        return False
+    if dry_run:
+        return True
+    with tempfile.TemporaryDirectory() as td:
+        work = os.path.join(td, "SYSTEM")
+        shutil.copyfile(wm.hive, work)
+        reg = ["Windows Registry Editor Version 5.00", ""]
+        for adapter, dev, key in updates:
+            reg.append(f"[{PREFIX}\\{cs}\\Services\\BTHPORT\\Parameters\\Keys\\{mac_plain(adapter)}]")
+            reg.append(f'"{mac_plain(dev)}"=hex:' + ",".join(key[i:i + 2].lower() for i in range(0, 32, 2)))
+            reg.append("")
+        rf = os.path.join(td, "in.reg")
+        with open(rf, "w", newline="\r\n") as f:
+            f.write("\n".join(reg) + "\n")
+        # -C commit without asking, -N only overwrite existing same-size values (no new allocations)
+        r = run(["reged", "-I", "-C", "-N", work, PREFIX, rf])
+        got, _ = (parse_reg(reged_export(work, f"\\{cs}\\Services\\BTHPORT\\Parameters\\Keys",
+                                         os.path.join(td, "v.reg"))), None)
+        bad = [d for a, d, k in updates if got.get(a, {}).get(d) != k]
+        if bad or not hive_is_clean(work):
+            log(f"  registry edit did not verify ({', '.join(bad) or 'header'}) — Windows left untouched")
+            if r.stderr.strip():
+                log("  reged: " + r.stderr.strip().splitlines()[-1])
+            return False
+        # Back up the real hive, then replace it with the verified copy.
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        bk = os.path.join(BACKUP_DIR, "SYSTEM-" + time.strftime("%Y%m%d-%H%M%S"))
+        shutil.copy2(wm.hive, bk)
+        old = sorted(glob.glob(os.path.join(BACKUP_DIR, "SYSTEM-*")))
+        for o in old[:-KEEP_HIVE_BACKUPS]:
+            os.remove(o)
+        tmp_dst = wm.hive + ".btsync-new"
+        shutil.copyfile(work, tmp_dst)
+        os.replace(tmp_dst, wm.hive)
+        run(["sync"])
+        log(f"  Windows registry updated (backup: {bk})")
+        return True
+
+
+# =============================================================== Ubuntu side
+def linux_info_path(adapter, dev):
+    return os.path.join(BT_DIR, adapter, dev, "info")
+
+
+def linux_keys():
+    keys = {}
+    for p in glob.glob(os.path.join(BT_DIR, "??:??:??:??:??:??", "??:??:??:??:??:??", "info")):
+        dev_dir = os.path.dirname(p)
+        adapter, dev = os.path.basename(os.path.dirname(dev_dir)), os.path.basename(dev_dir)
+        k = current_key(open(p, encoding="utf-8", errors="replace").read())
+        if k:
+            keys.setdefault(adapter, {})[dev] = k
+    return keys
+
+
+def current_key(info):
+    m = re.search(r"^\[LinkKey\]\s*\n(?:(?!\[).*\n)*?Key=([0-9A-Fa-f]{32})", info, re.M)
+    return m.group(1).upper() if m else None
+
+
+def set_key(info, key):
+    if re.search(r"^\[LinkKey\]", info, re.M):
+        return re.sub(r"(^\[LinkKey\]\s*\n(?:(?!\[).*\n)*?)Key=[0-9A-Fa-f]*",
+                      lambda m: m.group(1) + "Key=" + key, info, count=1, flags=re.M)
+    return info.rstrip("\n") + f"\n\n[LinkKey]\nKey={key}\nType=4\nPINLength=0\n"
+
+
+def device_name(adapter, dev):
+    p = linux_info_path(adapter, dev)
+    if os.path.isfile(p):
+        m = re.search(r"^Name=(.*)$", open(p, encoding="utf-8", errors="replace").read(), re.M)
+        if m:
+            return m.group(1)
+    return dev
+
+
+def write_linux_key(adapter, dev, key, create=False):
+    p = linux_info_path(adapter, dev)
+    if os.path.isfile(p):
+        bk = os.path.join(BACKUP_DIR, "linux-" + time.strftime("%Y%m%d-%H%M%S"), adapter, dev)
+        os.makedirs(bk, exist_ok=True)
+        shutil.copy2(p, os.path.join(bk, "info"))
+        info = set_key(open(p, encoding="utf-8", errors="replace").read(), key)
+    elif create:
+        os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
+        info = f"[General]\nName={dev}\nTrusted=true\nBlocked=false\n\n[LinkKey]\nKey={key}\nType=4\nPINLength=0\n"
+    else:
+        return False
+    with open(p + ".btsync-new", "w") as f:
+        f.write(info)
+    os.chmod(p + ".btsync-new", 0o600)
+    os.replace(p + ".btsync-new", p)
+    return True
+
+
+# =============================================================== state
+def load_state():
+    try:
+        return json.load(open(STATE_FILE))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    with open(STATE_FILE + ".new", "w") as f:
+        json.dump(state, f, indent=1, sort_keys=True)
+    os.chmod(STATE_FILE + ".new", 0o600)
+    os.replace(STATE_FILE + ".new", STATE_FILE)
+
+
+def decide(w, l, s):
+    """Which way to copy. w/l = Windows/Ubuntu key, s = key both had at last sync."""
+    if w == l:
+        return "same"
+    if s and l == s:
+        return "pull"          # only Windows changed
+    if s and w == s:
+        return "push"          # only Ubuntu changed
+    return "pull"              # first run / both changed: Windows wins (never writes Windows blindly)
+
+
+# =============================================================== main
+def main():
+    ap = argparse.ArgumentParser(description="Two-way Bluetooth pairing sync, Windows <-> Ubuntu.")
+    ap.add_argument("--status", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--pull-only", action="store_true")
+    ap.add_argument("--create", action="store_true")
+    ap.add_argument("--no-restart", action="store_true")
+    ap.add_argument("--device", help="Windows partition (auto-detected)")
+    a = ap.parse_args()
+    if os.geteuid() != 0:
+        sys.exit(f"[{TAG}] run as root: sudo bt-dualboot-sync {' '.join(sys.argv[1:])}")
+
+    readonly = a.status or a.dry_run or a.pull_only
+    state = load_state()
+    pulled = 0
+    with WindowsMount(a.device, write=not readonly) as wm:
+        wkeys, cs = windows_keys(wm.hive)
+        lkeys = linux_keys()
+        pushes = []
+        for adapter in sorted(set(wkeys) | set(lkeys)):
+            if adapter not in lkeys and not os.path.isdir(os.path.join(BT_DIR, adapter)):
+                continue
+            wd, ld = wkeys.get(adapter, {}), lkeys.get(adapter, {})
+            for dev in sorted(set(wd) | set(ld)):
+                sid, name = f"{adapter}/{dev}", device_name(adapter, dev)
+                w, l, s = wd.get(dev), ld.get(dev), state.get(sid)
+                if w and not l:
+                    if a.status:
+                        log(f"{name:<22} {dev}  paired in Windows only")
+                    elif a.create:
+                        log(f"{name:<22} {dev}  Windows only -> adding to Ubuntu")
+                        if not a.dry_run and write_linux_key(adapter, dev, w, create=True):
+                            state[sid] = w; pulled += 1
+                    continue
+                if l and not w:
+                    if a.status:
+                        log(f"{name:<22} {dev}  paired in Ubuntu only (pair once in Windows to share it)")
+                    continue
+                d = decide(w, l, s)
+                if a.status:
+                    log(f"{name:<22} {dev}  " + {"same": "in sync",
+                        "pull": "Windows is newer -> will copy to Ubuntu",
+                        "push": "Ubuntu is newer -> will copy to Windows"}[d])
+                    continue
+                if d == "same":
+                    state[sid] = w
+                elif d == "pull":
+                    log(f"{name}: Windows has the newer pairing -> updating Ubuntu")
+                    if not a.dry_run and write_linux_key(adapter, dev, w):
+                        state[sid] = w; pulled += 1
+                elif d == "push":
+                    if a.pull_only:
+                        log(f"{name}: Ubuntu has the newer pairing (skipped: --pull-only)")
+                    else:
+                        log(f"{name}: Ubuntu has the newer pairing -> updating Windows")
+                        pushes.append((adapter, dev, l, sid))
+        if pushes and push_to_windows(wm, cs, [(ad, dv, k) for ad, dv, k, _ in pushes], a.dry_run):
+            if not a.dry_run:
+                for _, _, k, sid in pushes:
+                    state[sid] = k
+
+    if a.status or a.dry_run:
+        return 0
+    save_state(state)
+    if pulled and not a.no_restart and run(["systemctl", "is-active", "--quiet", "bluetooth"]).returncode == 0:
+        log("restarting bluetooth so Ubuntu uses the new keys")
+        run(["systemctl", "restart", "bluetooth"])
+    log("sync complete")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

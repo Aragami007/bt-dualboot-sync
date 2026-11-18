@@ -1,0 +1,19 @@
+[Unit]
+Description=Two-way Bluetooth pairing sync between Windows and Ubuntu (dual boot)
+# Start: runs before BlueZ, so Ubuntu boots with Windows' newest keys.
+# Stop:  runs after BlueZ has stopped at shutdown, so Ubuntu's newest keys reach Windows.
+Before=bluetooth.service
+After=local-fs.target
+ConditionPathIsDirectory=/var/lib/bluetooth
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/bt-dualboot-sync --no-restart
+ExecStop=/usr/local/sbin/bt-dualboot-sync --no-restart
+TimeoutSec=60
+# Never block Bluetooth or shutdown if Windows can't be read
+SuccessExitStatus=0 1
+
+[Install]
+WantedBy=bluetooth.service

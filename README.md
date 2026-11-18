@@ -1,0 +1,146 @@
+# bt-dualboot-sync
+
+Keep classic Bluetooth pairings synchronized between Windows and Ubuntu on a dual-boot computer.
+
+The goal is seamless switching between operating systems without repeatedly pairing headphones, earbuds, or speakers. Both operating systems use the same Bluetooth adapter, but maintain separate pairing databases. Pairing again in one OS can leave the other OS with an obsolete link key.
+
+## Project status
+
+**Current version: v2, experimental.** This repository preserves the existing command-line tool and systemd boot/shutdown integration as the starting point for further development.
+
+The current service runs once at Ubuntu startup and again at shutdown. It is **not yet a continuously running, event-driven background process**, and it cannot guarantee successful reconnection in every situation. The reliability improvements listed below are planned, not implemented.
+
+## What works today
+
+- Reads classic BR/EDR link keys from the Windows SYSTEM registry hive and Ubuntu BlueZ files.
+- Compares both keys with the last synchronized key to infer which side changed.
+- Copies Windows keys into existing Ubuntu device records.
+- Updates existing Windows key values when the partition is writable and the hive passes its header check.
+- Supports status, dry-run, pull-only, and optional creation of Ubuntu records.
+- Backs up changed files and verifies requested Windows key changes on a temporary hive before replacement.
+
+## Requirements and initial pairing
+
+- Ubuntu with systemd, BlueZ, Python 3, and administrator access.
+- Windows on a readable NTFS partition using the same Bluetooth adapter.
+- `chntpw` (provides `reged`) and `ntfs-3g`; installed by the installer.
+- Classic Bluetooth devices. BLE key synchronization is not implemented.
+- Disable Windows Fast Startup and fully shut down Windows for Ubuntu-to-Windows updates. BitLocker-encrypted volumes are not supported by this tool.
+
+Pair each device once in both operating systems. **For this version's first synchronization, pair in Windows last**, then fully shut down Windows and boot Ubuntu. With no saved baseline, conflicting keys default to Windows. This is a fallback policy, not proof that the Windows key is newer.
+
+## Installation
+
+Clone this repository using a GitHub account with access, then run:
+
+```bash
+git clone https://github.com/Aragami007/bt-dualboot-sync.git
+cd bt-dualboot-sync
+sudo ./install.sh
+```
+
+The installer installs dependencies, copies the executable and service, enables the service, and immediately runs synchronization. It is not a preview-only operation.
+
+On an already-running Ubuntu session, the installer uses `--no-restart`. If it changes Ubuntu keys, restart Bluetooth afterward so BlueZ reloads them (this disconnects active Bluetooth devices):
+
+```bash
+sudo systemctl restart bluetooth.service
+```
+
+## Commands
+
+```bash
+sudo bt-dualboot-sync --status       # Show device state and proposed direction
+sudo bt-dualboot-sync --dry-run      # Preview without changing pairing/state files
+sudo bt-dualboot-sync                # Synchronize both directions now
+sudo bt-dualboot-sync --pull-only     # Never update Windows
+sudo bt-dualboot-sync --create        # Also create Windows-only records in Ubuntu
+sudo bt-dualboot-sync --no-restart    # Suppress Bluetooth restart after Linux changes
+sudo bt-dualboot-sync --device /dev/nvme0n1p3  # Example: select the actual Windows partition
+```
+
+`--status` and `--dry-run` may temporarily mount Windows read-only. `--pull-only` may still modify Ubuntu. `--create` is experimental: it builds a minimal record with a fixed link-key type and does not create Windows device records.
+
+Inspect service activity:
+
+```bash
+systemctl status bt-dualboot-sync.service
+journalctl -u bt-dualboot-sync.service -b
+```
+
+`active (exited)` is expected for the current oneshot service with `RemainAfterExit=yes`.
+
+## How synchronization works
+
+Ubuntu stores classic keys in `/var/lib/bluetooth/<adapter>/<device>/info`, under `[LinkKey]`. Windows stores them in its SYSTEM hive under the selected control set's `Services\BTHPORT\Parameters\Keys` branch.
+
+Let W be the Windows key, U the Ubuntu key, and S the saved last synchronized key:
+
+| State | Current action |
+| --- | --- |
+| W equals U | Record the matching baseline |
+| U equals S, W differs | Copy Windows to Ubuntu |
+| W equals S, U differs | Copy Ubuntu to Windows |
+| No baseline, or both differ from S | Default to Windows to Ubuntu |
+| Device exists only in Ubuntu | Leave it alone; pair once in Windows |
+| Device exists only in Windows | Leave it alone unless `--create` is supplied |
+
+Boot ordering runs synchronization before Bluetooth starts. Shutdown ordering runs it after Bluetooth stops when both units are stopping. Manual runs restart active Bluetooth after changing Ubuntu keys unless `--no-restart` is supplied.
+
+## Files and backups
+
+| Path | Purpose |
+| --- | --- |
+| `/usr/local/sbin/bt-dualboot-sync` | Installed Python executable |
+| `/etc/systemd/system/bt-dualboot-sync.service` | Boot/shutdown service |
+| `/var/lib/bt-dualboot-sync/state.json` | Last synchronized keys |
+| `/var/lib/bt-dualboot-sync/backups/SYSTEM-*` | Windows hive backups; latest five retained |
+| `/var/lib/bt-dualboot-sync/backups/linux-*/` | Backups of changed Ubuntu records |
+
+Pairing keys and registry backups are sensitive. Do not commit or attach them to issues. There is no automated restore command yet; restoring an entire SYSTEM hive may also revert unrelated Windows configuration.
+
+## Current limitations and known issues
+
+- Missing or conflicting history silently favors Windows and can overwrite a working Ubuntu key. Status currently describes this fallback as Windows being newer.
+- Pairing in Ubuntu is not synchronized immediately. An interrupted shutdown or unwritable Windows partition can leave Windows with an outdated key.
+- The tool trusts writable mount status and a limited hive-header check. These do not constitute complete validation of Windows shutdown state, registry integrity, or replacement-file security metadata.
+- Manual runs can overlap, and Linux updates can race with a running BlueZ process. Process locking and coordinated service handling are pending.
+- State corruption is treated as missing history. Registry export errors are not consistently distinguished from empty results.
+- An existing `[LinkKey]` section without `Key=` is not repaired correctly.
+- Backup creation can leave the state directory with broader permissions than intended. Explicit private-directory enforcement is pending.
+- New devices normally require pairing once in each OS. BLE devices, differing device addresses, and automatic connection/audio recovery are unsupported.
+- Automatic discovery selects the first Windows installation found. `--device` selects one for a manual invocation; there is no persistent configuration file yet.
+- Some skipped or failed operations still end with a success-like message. A matching key does not verify a successful Bluetooth connection.
+
+## Roadmap
+
+1. Harden synchronization: explicit conflicts, single-instance locking, validated state, private backups, durable writes, stronger Windows checks, and verified recovery.
+2. Coordinate Linux updates safely with BlueZ and fix installation/uninstallation lifecycle handling.
+3. Add a small event-driven Ubuntu background service that detects completed pairing changes, debounces events, and retries pending updates with backoff.
+4. Retain boot/shutdown synchronization as safeguards and add actionable diagnostics with optional bounded reconnection.
+5. Test repeated Windows → Ubuntu → Windows transitions, re-pairing in either OS, unavailable storage, interrupted writes, and service restarts.
+6. Investigate BLE support and, separately, a Windows companion for cases an Ubuntu-only service cannot handle.
+
+## Development and validation
+
+The executable uses Python's standard library. External commands perform mounting, registry access, and service control. There is currently no automated test suite or CI workflow.
+
+Non-invasive syntax checks:
+
+```bash
+python3 -c "from pathlib import Path; compile(Path('bt-dualboot-sync').read_text(), 'bt-dualboot-sync', 'exec')"
+bash -n install.sh uninstall.sh
+```
+
+Test registry writes only against disposable copies before hardware validation. Do not use real pairing keys or personal registry hives as repository fixtures.
+
+## Uninstall
+
+The current service has a shutdown hook. Stop it while its executable still exists; this invokes one final synchronization. Then remove the installation:
+
+```bash
+sudo systemctl stop bt-dualboot-sync.service
+sudo ./uninstall.sh
+```
+
+State and backups remain in `/var/lib/bt-dualboot-sync/`. The current uninstall script prints an outdated backup path; the path in this README is the actual v2 location.
