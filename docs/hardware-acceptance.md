@@ -10,7 +10,7 @@ This document provides the step-by-step execution procedure and recording templa
 ## 1. Recorded Environment & Timing Observations (AC3)
 
 ### Host Software & Driver Versions
- Ubuntu host versions below were recorded directly on the target laptop (from [`docs/acceptance-report.md`](acceptance-report.md) and [`docs/windows-patch-feasibility.md`](windows-patch-feasibility.md)). Fill in the remaining Windows and device fields during hardware execution:
+Ubuntu host versions below were recorded directly on the target laptop (from [`docs/acceptance-report.md`](acceptance-report.md) and [`docs/windows-patch-feasibility.md`](windows-patch-feasibility.md)). Fill in the remaining Windows and device fields during hardware execution:
 
 | Component | Observed / Recorded Version | Status |
 | :--- | :--- | :--- |
@@ -70,7 +70,7 @@ sudo python3 scripts/verify_ntfs_patch.py --driver ntfs3
 sudo python3 scripts/verify_ntfs_patch.py --driver ntfs-3g
 ```
 
-What each run does on a disposable 16 MiB sparse NTFS image (`tempfile.TemporaryDirectory()`):
+What each run does on a disposable 32 MiB sparse NTFS image (`tempfile.TemporaryDirectory()`, default `--image-size-mb 32`; `--self-test` uses 16 MiB):
 1. Formats an NTFS volume (`mkfs.ntfs`), loop-mounts it with the requested driver (`ntfs3` or `ntfs-3g`), and creates a synthetic `SYSTEM` hive (`0o640`).
 2. Captures pre-patch inode, mode/uid/gid, extended attributes (`os.listxattr` / `os.getxattr`), NTFS security descriptor audit (`ntfssecaudit -v`), `untouched_sha256`, and full `reged -x` export.
 3. Rehearses (`win_patch.rehearse_patch`) and applies (`win_patch.apply_in_place_patch`) a 16-byte in-place patch with `O_RDWR` + `lseek` + `write` + `fsync`.
@@ -88,7 +88,7 @@ What each run does on a disposable 16 MiB sparse NTFS image (`tempfile.Temporary
 
 ## 3. Device Inventory & CMF Buds Transport / Key Inspection (AC2)
 
- Hardware validation must cover at least **two distinct Bluetooth audio devices**, including **CMF Buds**, and inspect which transport and key types CMF Buds use in Windows and Ubuntu without claiming BLE synchronization support.
+Hardware validation must cover at least **two distinct Bluetooth audio devices**, including **CMF Buds**, and inspect which transport and key types CMF Buds use in Windows and Ubuntu without claiming BLE synchronization support.
 
 ### Inspection Commands (Redacted — Never Log Raw Keys)
 
