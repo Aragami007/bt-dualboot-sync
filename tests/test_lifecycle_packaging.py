@@ -12,6 +12,7 @@ from tests.support import ADAPTER, DEVICE, NEW, OLD, OTHER, ROOT, TOOL_PATH, Eng
 
 SID = f"{ADAPTER}/{DEVICE}"
 SERVICE_PATH = os.path.join(ROOT, "bt-dualboot-sync.service")
+TRIGGER_SERVICE_PATH = os.path.join(ROOT, "bt-dualboot-sync-trigger.service")
 INSTALL_SH = os.path.join(ROOT, "install.sh")
 UNINSTALL_SH = os.path.join(ROOT, "uninstall.sh")
 
@@ -42,6 +43,25 @@ class SystemdUnitLifecycleTests(unittest.TestCase):
         self.assertEqual("/usr/local/sbin/bt-dualboot-sync --boot", svc.get("ExecStart"))
         self.assertEqual("/usr/local/sbin/bt-dualboot-sync --shutdown", svc.get("ExecStop"))
         self.assertEqual({"0", "1", "2", "3"}, set(svc.get("SuccessExitStatus", "").split()))
+
+        wanted_by = inst.get("WantedBy", "").split()
+        self.assertIn("bluetooth.service", wanted_by)
+        self.assertIn("multi-user.target", wanted_by)
+
+    def test_trigger_service_unit_orders_after_bluetooth_and_runs_sleeping_watcher(self):
+        cp = _parse_unit_file(TRIGGER_SERVICE_PATH)
+        unit = cp["Unit"]
+        svc = cp["Service"]
+        inst = cp["Install"]
+
+        after = unit.get("After", "").split()
+        part_of = unit.get("PartOf", "").split()
+        self.assertIn("bluetooth.service", after)
+        self.assertIn("bt-dualboot-sync.service", after)
+        self.assertIn("bluetooth.service", part_of)
+
+        self.assertEqual("simple", svc.get("Type"))
+        self.assertEqual("/usr/local/sbin/bt-dualboot-sync --watch-pairing", svc.get("ExecStart"))
 
         wanted_by = inst.get("WantedBy", "").split()
         self.assertIn("bluetooth.service", wanted_by)
@@ -523,12 +543,15 @@ class PackagingScriptsDisposableTests(unittest.TestCase):
         sbin_bin = os.path.join(self.destdir, "usr/local/sbin/bt-dualboot-sync")
         lib_wp = os.path.join(self.destdir, "usr/local/lib/bt-dualboot-sync/win_patch.py")
         unit_file = os.path.join(self.destdir, "etc/systemd/system/bt-dualboot-sync.service")
+        trigger_unit_file = os.path.join(self.destdir, "etc/systemd/system/bt-dualboot-sync-trigger.service")
         self.assertTrue(os.path.isfile(sbin_bin))
         self.assertTrue(os.path.isfile(lib_wp))
         self.assertTrue(os.path.isfile(unit_file))
+        self.assertTrue(os.path.isfile(trigger_unit_file))
         self.assertEqual(0o755, stat.S_IMODE(os.stat(sbin_bin).st_mode))
         self.assertEqual(0o644, stat.S_IMODE(os.stat(lib_wp).st_mode))
         self.assertEqual(0o644, stat.S_IMODE(os.stat(unit_file).st_mode))
+        self.assertEqual(0o644, stat.S_IMODE(os.stat(trigger_unit_file).st_mode))
 
         # Executing the installed binary from /usr/local/sbin (without win_patch.py in sbin) must import win_patch.
         help_res = subprocess.run(
@@ -542,6 +565,8 @@ class PackagingScriptsDisposableTests(unittest.TestCase):
         self.assertIn("--install-init", help_res.stdout)
         self.assertIn("--boot", help_res.stdout)
         self.assertIn("--shutdown", help_res.stdout)
+        self.assertIn("--watch-pairing", help_res.stdout)
+        self.assertIn("--pairing-trigger", help_res.stdout)
 
     def test_install_clears_skip_stop_runs_init_systemd_and_status(self):
         state_dir = os.path.join(self.destdir, "var/lib/bt-dualboot-sync")
@@ -559,8 +584,9 @@ class PackagingScriptsDisposableTests(unittest.TestCase):
         self.assertEqual(
             [
                 "daemon-reload",
-                "enable bt-dualboot-sync.service",
+                "enable bt-dualboot-sync.service bt-dualboot-sync-trigger.service",
                 "restart bt-dualboot-sync.service",
+                "restart bt-dualboot-sync-trigger.service",
             ],
             sc_lines,
         )
@@ -572,10 +598,11 @@ class PackagingScriptsDisposableTests(unittest.TestCase):
         res_in = self._run_script(INSTALL_SH)
         self.assertEqual(0, res_in.returncode, res_in.stderr)
 
-        # Simulate enabled wants symlink and existing state/backups/settings.
+        # Simulate enabled wants symlinks and existing state/backups/settings.
         wants_dir = os.path.join(self.destdir, "etc/systemd/system/bluetooth.service.wants")
         os.makedirs(wants_dir, exist_ok=True)
         os.symlink("../bt-dualboot-sync.service", os.path.join(wants_dir, "bt-dualboot-sync.service"))
+        os.symlink("../bt-dualboot-sync-trigger.service", os.path.join(wants_dir, "bt-dualboot-sync-trigger.service"))
 
         state_dir = os.path.join(self.destdir, "var/lib/bt-dualboot-sync")
         bk_dir = os.path.join(state_dir, "backups")
@@ -595,15 +622,19 @@ class PackagingScriptsDisposableTests(unittest.TestCase):
             sc_lines = f.read().splitlines()
         self.assertEqual(
             [
+                "stop bt-dualboot-sync-trigger.service",
+                "disable bt-dualboot-sync-trigger.service",
                 "stop bt-dualboot-sync.service",
                 "disable bt-dualboot-sync.service",
                 "daemon-reload",
             ],
             sc_lines,
         )
-        # Unit, wants symlink, sbin binary, and lib dir are all gone.
+        # Units, wants symlinks, sbin binary, and lib dir are all gone.
         self.assertFalse(os.path.lexists(os.path.join(self.destdir, "etc/systemd/system/bt-dualboot-sync.service")))
+        self.assertFalse(os.path.lexists(os.path.join(self.destdir, "etc/systemd/system/bt-dualboot-sync-trigger.service")))
         self.assertFalse(os.path.lexists(os.path.join(wants_dir, "bt-dualboot-sync.service")))
+        self.assertFalse(os.path.lexists(os.path.join(wants_dir, "bt-dualboot-sync-trigger.service")))
         self.assertFalse(os.path.lexists(os.path.join(self.destdir, "usr/local/sbin/bt-dualboot-sync")))
         self.assertFalse(os.path.lexists(os.path.join(self.destdir, "usr/local/lib/bt-dualboot-sync")))
 

@@ -31,9 +31,11 @@ Runs automatically at every Ubuntu boot and shutdown (systemd). Manual use, as r
   bt-dualboot-sync --device DEV    select a specific Windows NTFS partition
   bt-dualboot-sync --boot          systemd boot lifecycle run (10s default budget)
   bt-dualboot-sync --shutdown      systemd shutdown lifecycle run (10s default budget)
+  bt-dualboot-sync --pairing-trigger  one-shot pairing trigger sync (implies --no-restart; 10s default budget)
+  bt-dualboot-sync --watch-pairing    sleeping inotify pairing watcher daemon
   bt-dualboot-sync --install-init  migrate v2 state, preserve backups/settings, record Windows selection
 """
-import argparse, contextlib, errno, fcntl, glob, hashlib, json, math, os, re, shutil, stat, struct, subprocess, sys, tempfile, time
+import argparse, contextlib, ctypes, errno, fcntl, glob, hashlib, json, math, os, re, select, shutil, signal, stat, struct, subprocess, sys, tempfile, time
 from dataclasses import dataclass, replace
 from typing import Callable
 
@@ -55,6 +57,30 @@ DEFAULT_CMD_TIMEOUT = 10.0
 CLEANUP_CMD_TIMEOUT = 5.0
 LIFECYCLE_BUDGET_SECONDS = 10.0
 COMMIT_DEADLINE_RESERVE_SECONDS = 2.0
+DEFAULT_PAIRING_SETTLE_SECONDS = 1.5
+DEFAULT_MAX_COALESCE_SECONDS = 10.0
+DEFAULT_MAX_PARTIAL_RETRIES = 3
+IN_MODIFY = 0x00000002
+IN_ATTRIB = 0x00000004
+IN_CLOSE_WRITE = 0x00000008
+IN_MOVED_FROM = 0x00000040
+IN_MOVED_TO = 0x00000080
+IN_CREATE = 0x00000100
+IN_DELETE = 0x00000200
+IN_DELETE_SELF = 0x00000400
+IN_MOVE_SELF = 0x00000800
+IN_UNMOUNT = 0x00002000
+IN_Q_OVERFLOW = 0x00004000
+IN_IGNORED = 0x00008000
+IN_DONT_FOLLOW = 0x02000000
+IN_ISDIR = 0x40000000
+IN_CLOEXEC = 0o2000000
+IN_NONBLOCK = 0o0004000
+INOTIFY_WATCH_MASK = (
+    IN_CREATE | IN_MOVED_TO | IN_CLOSE_WRITE | IN_MODIFY | IN_ATTRIB
+    | IN_DELETE | IN_DELETE_SELF | IN_MOVED_FROM | IN_MOVE_SELF | IN_DONT_FOLLOW
+)
+_INOTIFY_EVENT_HDR = struct.Struct("iIII")
 PREFIX = "HKEY_LOCAL_MACHINE\\SYSTEM"
 TAG = "bt-dualboot-sync"
 STATE_VERSION = 4
@@ -353,10 +379,11 @@ class Env:
         return os.path.join(self.state_dir, "backups")
 
 
-def real_env():
-    return Env(bt_dir=BT_DIR, state_dir=STATE_DIR, run=run, mount=WindowsMount, bluez=Bluez(),
-               now=time.time, boot_id=boot_id, probe=probe_connection, log=log,
-               discover_volumes=discover_volumes, lock=exclusive_sync_lock)
+def real_env(bt_dir=None, state_dir=None):
+    return Env(bt_dir=bt_dir or BT_DIR, state_dir=state_dir or STATE_DIR, run=run,
+               mount=WindowsMount, bluez=Bluez(), now=time.time, boot_id=boot_id,
+               probe=probe_connection, log=log, discover_volumes=discover_volumes,
+               lock=exclusive_sync_lock)
 
 
 def mac_colon(raw):
@@ -2032,8 +2059,18 @@ def parse_args(argv):
     lc = ap.add_mutually_exclusive_group()
     lc.add_argument("--boot", action="store_true", help="Boot lifecycle run (before BlueZ; 10s default budget)")
     lc.add_argument("--shutdown", action="store_true", help="Shutdown lifecycle run (after BlueZ; 10s default budget)")
+    lc.add_argument("--pairing-trigger", action="store_true",
+                    help="One-shot pairing-trigger synchronization (implies --no-restart; 10s default budget)")
+    lc.add_argument("--watch-pairing", action="store_true",
+                    help="Run sleeping inotify pairing watcher daemon")
+    ap.add_argument("--settle-seconds", type=float, default=DEFAULT_PAIRING_SETTLE_SECONDS,
+                    help="Settle/coalesce window in seconds for --watch-pairing (default: 1.5)")
+    ap.add_argument("--bt-dir", default=None,
+                    help="Override Ubuntu Bluetooth directory (default: /var/lib/bluetooth)")
+    ap.add_argument("--state-dir", default=None,
+                    help="Override state directory (default: /var/lib/bt-dualboot-sync)")
     ap.add_argument("--budget-seconds", type=float, default=None,
-                    help="Attempt time budget in seconds (defaults to 10.0 for --boot/--shutdown)")
+                    help="Attempt time budget in seconds (defaults to 10.0 for --boot/--shutdown/--pairing-trigger)")
     ap.add_argument("--install-init", action="store_true",
                     help="Initialize/upgrade state, clear uninstall skip-stop flag, and record Windows selection")
     ap.add_argument("--create", action="store_true")
@@ -2198,6 +2235,7 @@ def _apply_linux_updates(a, env, state, devices, linux_updates, lsnaps, cur_boot
         or getattr(a, "boot", False)
         or getattr(a, "shutdown", False)
         or getattr(a, "install_init", False)
+        or getattr(a, "pairing_trigger", False)
     )
     if effective_no_restart and env.bluez.is_active():
         for adapter, dev, w, l, sid, dec, ble_present, is_create in linux_updates:
@@ -2352,8 +2390,14 @@ def _update_session_snapshots(state, is_boot_run, cur_boot_id, now, lkeys, wkeys
             "recorded_at": cur.get("recorded_at", now),
         }
     for sid, key in pushed.items():
-        if sid in snaps:
-            snaps[sid]["windows_key"] = key
+        cur = snaps.get(sid, {})
+        snaps[sid] = {
+            "boot_ubuntu_key": cur.get("boot_ubuntu_key", key),
+            "expected_ubuntu_key": key,
+            "ubuntu_key": key,
+            "windows_key": key,
+            "recorded_at": cur.get("recorded_at", now),
+        }
     if win_trusted:
         for sid, snap in snaps.items():
             if snap.get("windows_key") is None and wflat.get(sid) and wflat.get(sid) == lflat.get(sid):
@@ -2619,7 +2663,7 @@ def _resolve_attempt_budget(a, env):
             env.log(f"error: --budget-seconds must be finite and > 0 (got {raw_budget!r})")
             return None, False
         return AttemptBudget(env.now, budget_seconds), True
-    if getattr(a, "boot", False) or getattr(a, "shutdown", False):
+    if getattr(a, "boot", False) or getattr(a, "shutdown", False) or getattr(a, "pairing_trigger", False):
         return AttemptBudget(env.now, LIFECYCLE_BUDGET_SECONDS), True
     return AttemptBudget(env.now, None), True
 
@@ -2693,6 +2737,20 @@ def _validate_mode_args(a, log):
     token = getattr(a, "preview_token", None)
     exp_src = getattr(a, "expected_source", None)
     exp_tgt = getattr(a, "expected_target", None)
+    if getattr(a, "pairing_trigger", False):
+        bad_trigger = [
+            flag for flag, active in (
+                ("--status", a.status),
+                ("--probe", bool(probe)),
+                ("--choose", bool(choose)),
+                ("--install-init", a.install_init),
+                ("--set-pull-only", a.set_pull_only),
+                ("--unset-pull-only", a.unset_pull_only),
+            ) if active
+        ]
+        if bad_trigger:
+            log(f"error: --pairing-trigger cannot be combined with {', '.join(bad_trigger)}")
+            return False
     if choose and probe:
         log("error: --choose and --probe cannot be combined")
         return False
@@ -2703,6 +2761,7 @@ def _validate_mode_args(a, log):
                 ("--dry-run", a.dry_run),
                 ("--boot", a.boot),
                 ("--shutdown", a.shutdown),
+                ("--pairing-trigger", getattr(a, "pairing_trigger", False)),
                 ("--install-init", a.install_init),
                 ("--create", a.create),
                 ("--set-pull-only", a.set_pull_only),
@@ -2725,6 +2784,7 @@ def _validate_mode_args(a, log):
             ("--status", a.status),
             ("--boot", a.boot),
             ("--shutdown", a.shutdown),
+            ("--pairing-trigger", getattr(a, "pairing_trigger", False)),
             ("--install-init", a.install_init),
             ("--create", a.create),
             ("--set-pull-only", a.set_pull_only),
@@ -3179,10 +3239,11 @@ def run_sync(a, env):
     if getattr(a, "install_init", False) and inspect_only:
         log("error: --install-init cannot be combined with --status or --dry-run")
         return EXIT_ERROR
-    if getattr(a, "shutdown", False):
+    if getattr(a, "shutdown", False) or getattr(a, "pairing_trigger", False):
         skip_flag = os.path.join(env.state_dir, UNINSTALL_SKIP_STOP_FLAG)
         if os.path.lexists(skip_flag):
-            log("uninstall skip-stop flag present; skipping shutdown sync")
+            mode_label = "shutdown" if getattr(a, "shutdown", False) else "pairing-trigger"
+            log(f"uninstall skip-stop flag present; skipping {mode_label} sync")
             return EXIT_COMPLETE
     budget, ok_budget = _resolve_attempt_budget(a, env)
     if not ok_budget:
@@ -3213,6 +3274,44 @@ def _record_unavailable_boot_observation(env, state, state_meta, lkeys, cur_boot
         ds.setdefault("pending", None)
         _record_pre_reconciliation(ds, None, l, False, False, False, False, False, cur_boot_id, env.now())
     _update_session_snapshots(state, True, cur_boot_id, env.now(), lkeys, {}, False, {}, {})
+    state["last_outcome"] = outcome
+    save_state(env, state)
+
+
+def _record_unavailable_pending_exports(env, state, state_meta, lkeys, linvalid, cur_boot_id, outcome, reason):
+    """When Windows is unavailable during a non-boot run, persist durable pending exports
+    for any Ubuntu pairing changes corroborated by baseline or current-boot session snapshot."""
+    _reconcile_v2_candidates(state, state_meta["v2_baselines"], lkeys, {}, False)
+    devices = state.setdefault("devices", {})
+    snaps = state.get("session_snapshot") or {}
+    inst_id = state.get("installation_id")
+    for sid, l in _flat_keys(lkeys).items():
+        ad, dv = sid.split("/", 1)
+        l_inv = dv in linvalid.get(ad, set())
+        ds = devices.setdefault(sid, {"baseline": None, "pending": None})
+        ds.setdefault("baseline", None)
+        ds.setdefault("pending", None)
+        _record_pre_reconciliation(ds, None, l, False, l_inv, False, False, False, cur_boot_id, env.now())
+        if l_inv or _intent_blocks_device(state.get("write_intent"), sid):
+            continue
+        existing = ds.get("pending")
+        baseline = ds.get("baseline")
+        snap = snaps.get(sid) or {}
+        exp_ubu = snap.get("expected_ubuntu_key", snap.get("ubuntu_key"))
+        val_win = snap.get("windows_key")
+        target_w = None
+        if existing and existing.get("direction") == "push" and existing.get("target_key"):
+            target_w = existing["target_key"]
+        elif baseline and l != baseline:
+            target_w = val_win or baseline
+        elif exp_ubu and l != exp_ubu and val_win:
+            target_w = val_win
+        if target_w and l != target_w:
+            ds["pending"] = _make_pending(
+                "push", l, target_w, cur_boot_id, env.now(), inst_id,
+                reason, existing=existing,
+            )
+            ds["outcome"] = "pending_push"
     state["last_outcome"] = outcome
     save_state(env, state)
 
@@ -3292,8 +3391,10 @@ def _run_sync_body(a, env, inspect_only, budget=None):
         if not inspect_only and is_boot_run:
             _record_unavailable_boot_observation(env, state, state_meta, lkeys, cur_boot_id, "error")
         elif not inspect_only:
-            state["last_outcome"] = "error"
-            save_state(env, state)
+            _record_unavailable_pending_exports(
+                env, state, state_meta, lkeys, linvalid, cur_boot_id, "error",
+                "attempt budget exhausted before Windows scan",
+            )
         log("exit category: error")
         return EXIT_ERROR
 
@@ -3306,8 +3407,10 @@ def _run_sync_body(a, env, inspect_only, budget=None):
         if not inspect_only and is_boot_run:
             _record_unavailable_boot_observation(env, state, state_meta, lkeys, cur_boot_id, sel["exit_category"])
         elif not inspect_only:
-            state["last_outcome"] = sel["exit_category"]
-            save_state(env, state)
+            _record_unavailable_pending_exports(
+                env, state, state_meta, lkeys, linvalid, cur_boot_id, sel["exit_category"],
+                sel["error"] or "Windows volume unavailable",
+            )
         return EXIT_NEEDS_ATTENTION if sel["exit_category"] == "needs_attention" else EXIT_ERROR
 
     selected_device = sel["device"]
@@ -3684,13 +3787,24 @@ def _run_sync_body(a, env, inspect_only, budget=None):
         if not inspect_only and is_boot_run:
             _record_unavailable_boot_observation(env, state, state_meta, lkeys, cur_boot_id, "error")
         elif not inspect_only:
-            state["last_outcome"] = "error"
-            save_state(env, state)
+            _record_unavailable_pending_exports(
+                env, state, state_meta, lkeys, linvalid, cur_boot_id, "error",
+                f"Windows access timed out ({exc})",
+            )
         log("exit category: error")
         return EXIT_ERROR
-    except SystemExit:
+    except SystemExit as exc:
         if not inspect_only and is_boot_run:
             _record_unavailable_boot_observation(env, state, state_meta, lkeys, cur_boot_id, "error")
+        elif not inspect_only and getattr(a, "pairing_trigger", False):
+            _record_unavailable_pending_exports(
+                env, state, state_meta, lkeys, linvalid, cur_boot_id, "error",
+                str(exc) or "Windows partition unavailable",
+            )
+        if getattr(a, "pairing_trigger", False):
+            log(f"error: Windows unavailable during pairing trigger ({exc}); durable pending export recorded")
+            log("exit category: error")
+            return EXIT_ERROR
         raise
 
     if settings_err:
@@ -3700,15 +3814,728 @@ def _run_sync_body(a, env, inspect_only, budget=None):
     return EXIT_NEEDS_ATTENTION if needs_attention else EXIT_COMPLETE
 
 
+# =============================================================== pairing watcher
+@dataclass(frozen=True)
+class WatchEvent:
+    """A single filesystem or lifecycle event delivered to PairingWatcher."""
+    kind: str = "fs"  # "fs", "resume", "bluez_restart", "reload", "overflow", "stop"
+    path: str = ""
+    name: str = ""
+    mask: int = 0
+    is_dir: bool = False
+
+
+class InotifyEventSource:
+    """Linux kernel inotify event source sleeping with poll(None) when idle."""
+
+    def __init__(self):
+        self._libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        self._libc.inotify_init1.argtypes = [ctypes.c_int]
+        self._libc.inotify_init1.restype = ctypes.c_int
+        self._libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        self._libc.inotify_add_watch.restype = ctypes.c_int
+        self._libc.inotify_rm_watch.argtypes = [ctypes.c_int, ctypes.c_int]
+        self._libc.inotify_rm_watch.restype = ctypes.c_int
+
+        fd = self._libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
+        if fd < 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        self._fd = fd
+        self._wake_r, self._wake_w = os.pipe()
+        for pfd in (self._wake_r, self._wake_w):
+            fl = fcntl.fcntl(pfd, fcntl.F_GETFL)
+            fcntl.fcntl(pfd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+            fdfl = fcntl.fcntl(pfd, fcntl.F_GETFD)
+            fcntl.fcntl(pfd, fcntl.F_SETFD, fdfl | fcntl.FD_CLOEXEC)
+
+        self._poller = select.poll()
+        self._poller.register(self._fd, select.POLLIN)
+        self._poller.register(self._wake_r, select.POLLIN)
+        self._path_to_wd = {}
+        self._wd_to_path = {}
+        self._pending_lifecycle = []
+        self._closed = False
+
+    def queue_lifecycle_event(self, kind):
+        self._pending_lifecycle.append(WatchEvent(kind=kind))
+        if not self._closed:
+            try:
+                os.write(self._wake_w, b"\x01")
+            except OSError:
+                pass
+
+    def watch_directory(self, path):
+        if self._closed:
+            return False
+        norm = os.path.normpath(os.path.abspath(path))
+        if os.path.islink(norm) or not os.path.isdir(norm):
+            return False
+        wd = self._libc.inotify_add_watch(self._fd, os.fsencode(norm), INOTIFY_WATCH_MASK)
+        if wd < 0:
+            return False
+        old_path = self._wd_to_path.get(wd)
+        if old_path and old_path != norm:
+            self._path_to_wd.pop(old_path, None)
+        self._path_to_wd[norm] = wd
+        self._wd_to_path[wd] = norm
+        return True
+
+    def unwatch_directory(self, path):
+        norm = os.path.normpath(os.path.abspath(path))
+        wd = self._path_to_wd.pop(norm, None)
+        if wd is not None:
+            self._wd_to_path.pop(wd, None)
+            if not self._closed:
+                self._libc.inotify_rm_watch(self._fd, wd)
+
+    def watched_directories(self):
+        return set(self._path_to_wd.keys())
+
+    def _drain_wake_pipe(self):
+        while True:
+            try:
+                data = os.read(self._wake_r, 64)
+                if not data:
+                    break
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
+    def _drain_inotify_fd(self):
+        events = []
+        while True:
+            try:
+                buf = os.read(self._fd, 65536)
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if not buf:
+                break
+            offset = 0
+            blen = len(buf)
+            while offset + _INOTIFY_EVENT_HDR.size <= blen:
+                wd, mask, _cookie, name_len = _INOTIFY_EVENT_HDR.unpack_from(buf, offset)
+                offset += _INOTIFY_EVENT_HDR.size
+                raw_name = buf[offset:offset + name_len]
+                offset += name_len
+                if mask & IN_Q_OVERFLOW:
+                    events.append(WatchEvent(kind="overflow", mask=mask))
+                    continue
+                dir_path = self._wd_to_path.get(wd, "")
+                if mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT):
+                    self._wd_to_path.pop(wd, None)
+                    if dir_path:
+                        self._path_to_wd.pop(dir_path, None)
+                name = raw_name.rstrip(b"\x00").decode("utf-8", errors="replace")
+                events.append(
+                    WatchEvent(
+                        kind="fs",
+                        path=dir_path,
+                        name=name,
+                        mask=mask,
+                        is_dir=bool(mask & IN_ISDIR),
+                    )
+                )
+        return events
+
+    def wait_events(self, timeout=None):
+        if self._pending_lifecycle:
+            self._drain_wake_pipe()
+            out = list(self._pending_lifecycle)
+            self._pending_lifecycle.clear()
+            out.extend(self._drain_inotify_fd())
+            return out
+        timeout_ms = None if timeout is None else max(0, int(math.ceil(float(timeout) * 1000.0)))
+        try:
+            ready = self._poller.poll(timeout_ms)
+        except InterruptedError:
+            ready = []
+        out = []
+        if self._pending_lifecycle:
+            self._drain_wake_pipe()
+            out.extend(self._pending_lifecycle)
+            self._pending_lifecycle.clear()
+        for fd, _ev in ready:
+            if fd == self._wake_r:
+                self._drain_wake_pipe()
+                if self._pending_lifecycle:
+                    out.extend(self._pending_lifecycle)
+                    self._pending_lifecycle.clear()
+            elif fd == self._fd:
+                out.extend(self._drain_inotify_fd())
+        return out
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        for fd in (self._fd, self._wake_r, self._wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self._path_to_wd.clear()
+        self._wd_to_path.clear()
+
+
+class ScriptedEventSource:
+    """Deterministic event source for driving PairingWatcher in tests without wall-clock sleeps."""
+
+    def __init__(self, advance_clock=None):
+        self.advance_clock = advance_clock or (lambda _dt: None)
+        self._queue = []
+        self._watched = set()
+        self.wait_timeouts = []
+        self.closed = False
+
+    def schedule(self, delay_seconds, action_fn=None, events=()):
+        self._queue.append([float(delay_seconds), action_fn, list(events)])
+
+    def watch_directory(self, path):
+        norm = os.path.normpath(os.path.abspath(path))
+        if os.path.islink(norm) or not os.path.isdir(norm):
+            return False
+        self._watched.add(norm)
+        return True
+
+    def unwatch_directory(self, path):
+        norm = os.path.normpath(os.path.abspath(path))
+        self._watched.discard(norm)
+
+    def watched_directories(self):
+        return set(self._watched)
+
+    def wait_events(self, timeout=None):
+        self.wait_timeouts.append(timeout)
+        if self._queue:
+            delay, action_fn, events = self._queue[0]
+            if timeout is not None and delay > timeout + 1e-9:
+                self._queue[0][0] = delay - timeout
+                self.advance_clock(timeout)
+                return []
+            self._queue.pop(0)
+            if delay > 0:
+                self.advance_clock(delay)
+            if action_fn is not None:
+                res = action_fn()
+                if isinstance(res, list):
+                    events = res
+            return list(events)
+        if timeout is not None:
+            if timeout > 0:
+                self.advance_clock(timeout)
+            return []
+        return [WatchEvent(kind="stop")]
+
+    def close(self):
+        self.closed = True
+
+
+class PairingWatcher:
+    """Sleeping 2-level directory watcher for /var/lib/bluetooth/<adapter>/<device>/info."""
+
+    def __init__(self, env, event_source=None, settle_seconds=DEFAULT_PAIRING_SETTLE_SECONDS,
+                 max_coalesce_seconds=DEFAULT_MAX_COALESCE_SECONDS,
+                 max_partial_retries=DEFAULT_MAX_PARTIAL_RETRIES,
+                 device_arg=None, sync_fn=None):
+        self.env = env
+        self.event_source = event_source if event_source is not None else InotifyEventSource()
+        self.settle_seconds = max(0.01, float(settle_seconds))
+        self.max_coalesce_seconds = max(self.settle_seconds, float(max_coalesce_seconds))
+        self.max_partial_retries = max(1, int(max_partial_retries))
+        self.device_arg = device_arg
+        self.sync_fn = sync_fn
+        self.bt_dir = os.path.normpath(os.path.abspath(env.bt_dir))
+
+        self.tracked_keys = {}
+        self.pending_deadline = None
+        self.burst_started_at = None
+        self.partial_retries = 0
+        self._recently_created_sids = set()
+        self._started = False
+
+        # Observable diagnostics for tests
+        self.sync_runs = 0
+        self.suppressed_imports = 0
+        self.partial_deferrals = 0
+        self.removed_records = 0
+        self.post_start_scans = 0
+
+    def _skip_stop_present(self):
+        return os.path.lexists(os.path.join(self.env.state_dir, UNINSTALL_SKIP_STOP_FLAG))
+
+    def _is_sync_lock_held(self):
+        lock_path = os.path.join(self.env.state_dir, "sync.lock")
+        if not os.path.lexists(lock_path) or os.path.islink(lock_path):
+            return False
+        try:
+            fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _nearest_existing_ancestor(self, path):
+        cur = os.path.normpath(os.path.abspath(path))
+        while True:
+            parent = os.path.dirname(cur)
+            if os.path.isdir(parent) and not os.path.islink(parent):
+                return parent
+            if parent == cur:
+                return parent
+            cur = parent
+
+    def _sync_watches(self):
+        """Ensure watches cover ancestor, bt_dir, every <adapter>, and every <adapter>/<device>."""
+        desired = set()
+        ancestor = self._nearest_existing_ancestor(self.bt_dir)
+        if ancestor and os.path.isdir(ancestor) and not os.path.islink(ancestor):
+            desired.add(ancestor)
+        if os.path.isdir(self.bt_dir) and not os.path.islink(self.bt_dir):
+            desired.add(self.bt_dir)
+            try:
+                with os.scandir(self.bt_dir) as ad_it:
+                    for ad_entry in ad_it:
+                        if not MAC_RE.match(ad_entry.name) or ad_entry.is_symlink():
+                            continue
+                        if not ad_entry.is_dir(follow_symlinks=False):
+                            continue
+                        ad_path = os.path.normpath(os.path.abspath(ad_entry.path))
+                        desired.add(ad_path)
+                        try:
+                            with os.scandir(ad_path) as dev_it:
+                                for dev_entry in dev_it:
+                                    if not MAC_RE.match(dev_entry.name) or dev_entry.is_symlink():
+                                        continue
+                                    if not dev_entry.is_dir(follow_symlinks=False):
+                                        continue
+                                    dev_path = os.path.normpath(os.path.abspath(dev_entry.path))
+                                    desired.add(dev_path)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+
+        current = self.event_source.watched_directories()
+        for stale in current - desired:
+            self.event_source.unwatch_directory(stale)
+        for path in sorted(desired - current):
+            self.event_source.watch_directory(path)
+        return desired
+
+    def _seed_tracked_keys_from_state(self):
+        state, _meta = load_state(self.env)
+        devices = state.get("devices") or {}
+        snaps = state.get("session_snapshot") or {}
+        seeded = {}
+        for sid in sorted(set(devices) | set(snaps)):
+            snap = snaps.get(sid) or {}
+            ds = devices.get(sid) or {}
+            expected = snap.get("expected_ubuntu_key") or snap.get("ubuntu_key") or ds.get("baseline")
+            if not expected and ds.get("pending") is None and ds.get("outcome") in (
+                "missing", "needs_attention", "partially_supported", "in_sync"
+            ):
+                expected = (ds.get("pre_reconciliation") or {}).get("ubuntu_key")
+            if expected and KEY_RE.match(expected):
+                seeded[sid] = expected.upper()
+        self.tracked_keys = seeded
+        return state
+
+    def _inspect_ubuntu_store(self):
+        """Scan /var/lib/bluetooth for valid [LinkKey] records and unsettled/partial records."""
+        if self._started:
+            self.post_start_scans += 1
+        keys_flat = {}
+        partial_sids = set()
+        ble_only_sids = set()
+        if not os.path.lexists(self.bt_dir):
+            return keys_flat, partial_sids, ble_only_sids
+        if os.path.islink(self.bt_dir) or not os.path.isdir(self.bt_dir):
+            return keys_flat, partial_sids, ble_only_sids
+        try:
+            with os.scandir(self.bt_dir) as ad_it:
+                for ad_entry in ad_it:
+                    if not MAC_RE.match(ad_entry.name) or ad_entry.is_symlink():
+                        continue
+                    if not ad_entry.is_dir(follow_symlinks=False):
+                        continue
+                    adapter = ad_entry.name.upper()
+                    try:
+                        with os.scandir(ad_entry.path) as dev_it:
+                            for dev_entry in dev_it:
+                                if not MAC_RE.match(dev_entry.name):
+                                    continue
+                                dev = dev_entry.name.upper()
+                                sid = f"{adapter}/{dev}"
+                                if dev_entry.is_symlink() or not dev_entry.is_dir(follow_symlinks=False):
+                                    continue
+                                try:
+                                    names = os.listdir(dev_entry.path)
+                                except OSError:
+                                    partial_sids.add(sid)
+                                    continue
+                                has_tmp = any(
+                                    n != "info" and (n.startswith(".info") or n.startswith("info.") or "info.tmp" in n)
+                                    for n in names
+                                )
+                                info_path = os.path.join(dev_entry.path, "info")
+                                if not os.path.lexists(info_path):
+                                    if has_tmp or sid in self._recently_created_sids:
+                                        partial_sids.add(sid)
+                                    continue
+                                try:
+                                    info = _read_text_nofollow(info_path)
+                                except OSError:
+                                    partial_sids.add(sid)
+                                    continue
+                                if has_tmp or not info.strip():
+                                    partial_sids.add(sid)
+                                    continue
+                                has_ble = bool(BLE_SECTION_RE.search(info))
+                                k, bad = parse_linux_link_key(info)
+                                if k:
+                                    keys_flat[sid] = k
+                                    self._recently_created_sids.discard(sid)
+                                elif bad:
+                                    partial_sids.add(sid)
+                                elif has_ble:
+                                    ble_only_sids.add(sid)
+                                    self._recently_created_sids.discard(sid)
+                                else:
+                                    partial_sids.add(sid)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return keys_flat, partial_sids, ble_only_sids
+
+    @staticmethod
+    def _is_already_synced_in_state(state, sid, key):
+        """Return True if `key` matches state's baseline or expected_ubuntu_key with no pending work."""
+        if not isinstance(state, dict):
+            return False
+        if _intent_blocks_device(state.get("write_intent"), sid):
+            return False
+        devices = state.get("devices") or {}
+        snaps = state.get("session_snapshot") or {}
+        ds = devices.get(sid) or {}
+        snap = snaps.get(sid) or {}
+        if ds.get("pending") is not None:
+            return False
+        return key in (ds.get("baseline"), snap.get("expected_ubuntu_key"))
+
+    def _invoke_trigger_sync(self):
+        if self._skip_stop_present():
+            return EXIT_COMPLETE
+        self.sync_runs += 1
+        if self.sync_fn is not None:
+            return self.sync_fn()
+        argv = ["--pairing-trigger"]
+        if self.device_arg:
+            argv.extend(["--device", self.device_arg])
+        return run_sync(parse_args(argv), self.env)
+
+    def reconcile_missed_events(self, retry_pending=False):
+        """Reconcile any Ubuntu pairing changes missed while watcher was not watching.
+        Never resets same-boot session_snapshot history."""
+        if self._skip_stop_present():
+            return EXIT_COMPLETE
+        self._sync_watches()
+        state, _meta = load_state(self.env)
+        keys_flat, partial_sids, _ble = self._inspect_ubuntu_store()
+
+        # Remove disappeared devices from tracked_keys without writing or resurrecting.
+        for sid in list(self.tracked_keys):
+            if sid not in keys_flat and sid not in partial_sids:
+                self.tracked_keys.pop(sid, None)
+                self.removed_records += 1
+
+        needs_sync = False
+        devices = state.get("devices") or {}
+        for sid, key in keys_flat.items():
+            prev = self.tracked_keys.get(sid)
+            ds = devices.get(sid) or {}
+            pend = ds.get("pending")
+            if retry_pending and isinstance(pend, dict) and pend.get("direction") == "push":
+                needs_sync = True
+                break
+            if prev == key:
+                continue
+            if self._is_already_synced_in_state(state, sid, key):
+                self.tracked_keys[sid] = key
+                continue
+            needs_sync = True
+
+        if partial_sids and not needs_sync:
+            self._arm_settle_timer(self.env.now(), reset_partial=False)
+            return EXIT_COMPLETE
+
+        rc = EXIT_COMPLETE
+        if needs_sync:
+            rc = self._invoke_trigger_sync()
+        for sid, key in keys_flat.items():
+            self.tracked_keys[sid] = key
+        return rc
+
+    def _arm_settle_timer(self, now, reset_partial=True):
+        if reset_partial:
+            self.partial_retries = 0
+        if self.burst_started_at is None:
+            self.burst_started_at = now
+        max_deadline = self.burst_started_at + self.max_coalesce_seconds
+        target = min(now + self.settle_seconds, max_deadline)
+        self.pending_deadline = max(self.pending_deadline or target, target)
+
+    def _clear_settle_timer(self):
+        self.pending_deadline = None
+        self.burst_started_at = None
+        self.partial_retries = 0
+
+    def _classify_rel_path(self, dir_path):
+        norm = os.path.normpath(os.path.abspath(dir_path)) if dir_path else ""
+        if not norm:
+            return "unknown", None, None
+        if norm == self.bt_dir:
+            return "bt_dir", None, None
+        if self.bt_dir.startswith(norm + os.sep):
+            return "ancestor", None, None
+        if not norm.startswith(self.bt_dir + os.sep):
+            return "outside", None, None
+        rel = norm[len(self.bt_dir) + 1:]
+        parts = [p for p in rel.split(os.sep) if p]
+        if len(parts) == 1 and MAC_RE.match(parts[0]):
+            return "adapter", parts[0].upper(), None
+        if len(parts) == 2 and MAC_RE.match(parts[0]) and MAC_RE.match(parts[1]):
+            return "device", parts[0].upper(), parts[1].upper()
+        return "other", None, None
+
+    def _handle_event(self, ev, now):
+        if ev.kind == "stop":
+            return False
+        if ev.kind in ("resume", "bluez_restart", "reload"):
+            self._clear_settle_timer()
+            self.reconcile_missed_events(retry_pending=(ev.kind == "resume"))
+            return True
+        if ev.kind == "overflow":
+            self._sync_watches()
+            self._arm_settle_timer(now, reset_partial=True)
+            return True
+        if ev.kind != "fs":
+            return True
+
+        level, ad, dv = self._classify_rel_path(ev.path)
+        self_removed = bool(ev.mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED | IN_UNMOUNT))
+        child_removed = bool(ev.mask & (IN_DELETE | IN_MOVED_FROM))
+        child_created = bool(ev.mask & (IN_CREATE | IN_MOVED_TO))
+
+        if level == "ancestor":
+            # Only care if child event is on the path toward bt_dir
+            child = os.path.normpath(os.path.join(ev.path, ev.name)) if ev.name else ""
+            if child and (child == self.bt_dir or self.bt_dir.startswith(child + os.sep)):
+                self._sync_watches()
+                self._arm_settle_timer(now, reset_partial=True)
+            return True
+
+        if level == "bt_dir":
+            if self_removed or (ev.name and MAC_RE.match(ev.name)):
+                self._sync_watches()
+                if child_created and ev.name and MAC_RE.match(ev.name):
+                    # Scan newly added adapter directory for any pre-created device directories
+                    ad_path = os.path.join(self.bt_dir, ev.name)
+                    if os.path.isdir(ad_path) and not os.path.islink(ad_path):
+                        try:
+                            for dname in os.listdir(ad_path):
+                                if MAC_RE.match(dname):
+                                    self._recently_created_sids.add(f"{ev.name.upper()}/{dname.upper()}")
+                        except OSError:
+                            pass
+                self._arm_settle_timer(now, reset_partial=True)
+            return True
+
+        if level == "adapter":
+            if self_removed or (ev.name and MAC_RE.match(ev.name)):
+                if ev.name and MAC_RE.match(ev.name):
+                    sid = f"{ad}/{ev.name.upper()}"
+                    if child_created:
+                        self._recently_created_sids.add(sid)
+                    elif child_removed:
+                        self._recently_created_sids.discard(sid)
+                self._sync_watches()
+                self._arm_settle_timer(now, reset_partial=True)
+            return True
+
+        if level == "device":
+            sid = f"{ad}/{dv}"
+            if self_removed:
+                self._recently_created_sids.discard(sid)
+                self._sync_watches()
+                self._arm_settle_timer(now, reset_partial=True)
+                return True
+            name = ev.name or ""
+            if name == "info" or name.startswith(".info") or name.startswith("info."):
+                if name == "info" and child_removed:
+                    self._recently_created_sids.discard(sid)
+                self._arm_settle_timer(now, reset_partial=True)
+            return True
+
+        return True
+
+    def _evaluate_settled_changes(self):
+        now = self.env.now()
+        if self._skip_stop_present():
+            self._clear_settle_timer()
+            return
+
+        self._sync_watches()
+        if self._is_sync_lock_held() and self.partial_retries < self.max_partial_retries:
+            self.partial_retries += 1
+            self.partial_deferrals += 1
+            self.pending_deadline = now + self.settle_seconds
+            return
+
+        keys_flat, partial_sids, _ble = self._inspect_ubuntu_store()
+        if partial_sids and self.partial_retries < self.max_partial_retries:
+            self.partial_retries += 1
+            self.partial_deferrals += 1
+            self.env.log(
+                f"deferring pairing trigger: unsettled Ubuntu record(s) {', '.join(sorted(partial_sids))} "
+                f"(retry {self.partial_retries}/{self.max_partial_retries})"
+            )
+            self.pending_deadline = now + self.settle_seconds
+            return
+
+        # Clear any lingering recently-created flags once partial retries finish
+        for sid in list(partial_sids):
+            self._recently_created_sids.discard(sid)
+        self._clear_settle_timer()
+
+        # Handle removed device records without invoking run_sync or resurrecting devices.
+        for sid in list(self.tracked_keys):
+            if sid not in keys_flat:
+                self.tracked_keys.pop(sid, None)
+                self.removed_records += 1
+
+        state, _meta = load_state(self.env)
+        changed_sids = []
+        for sid, key in sorted(keys_flat.items()):
+            prev = self.tracked_keys.get(sid)
+            if prev == key:
+                continue
+            if self._is_already_synced_in_state(state, sid, key):
+                self.tracked_keys[sid] = key
+                self.suppressed_imports += 1
+                self.env.log(f"pairing watcher: suppressed self-generated import for {sid}")
+                continue
+            changed_sids.append(sid)
+
+        if not changed_sids:
+            return
+
+        self._invoke_trigger_sync()
+        for sid, key in keys_flat.items():
+            self.tracked_keys[sid] = key
+
+    def start(self):
+        self._sync_watches()
+        self._seed_tracked_keys_from_state()
+        self.reconcile_missed_events(retry_pending=False)
+        self._started = True
+
+    def run(self):
+        if not self._started:
+            self.start()
+        try:
+            while True:
+                if self._skip_stop_present():
+                    return EXIT_COMPLETE
+                now = self.env.now()
+                if self.pending_deadline is not None and now >= self.pending_deadline - 1e-9:
+                    self._evaluate_settled_changes()
+                    continue
+                if self.pending_deadline is None:
+                    timeout = None
+                else:
+                    timeout = max(0.0, self.pending_deadline - now)
+                events = self.event_source.wait_events(timeout)
+                now = self.env.now()
+                for ev in events:
+                    if not self._handle_event(ev, now):
+                        return EXIT_COMPLETE
+                if self.pending_deadline is not None and self.env.now() >= self.pending_deadline - 1e-9:
+                    self._evaluate_settled_changes()
+        finally:
+            self.event_source.close()
+
+
+def run_pairing_watcher(a, env):
+    src = InotifyEventSource()
+
+    def _on_stop(_signum, _frame):
+        src.queue_lifecycle_event("stop")
+
+    def _on_reload(_signum, _frame):
+        src.queue_lifecycle_event("bluez_restart")
+
+    def _on_resume(_signum, _frame):
+        src.queue_lifecycle_event("resume")
+
+    prev_handlers = {}
+    for sig, handler in (
+        (signal.SIGTERM, _on_stop),
+        (signal.SIGINT, _on_stop),
+        (signal.SIGHUP, _on_reload),
+        (signal.SIGUSR1, _on_resume),
+    ):
+        try:
+            prev_handlers[sig] = signal.signal(sig, handler)
+        except (OSError, ValueError):
+            pass
+    try:
+        watcher = PairingWatcher(
+            env,
+            event_source=src,
+            settle_seconds=getattr(a, "settle_seconds", DEFAULT_PAIRING_SETTLE_SECONDS),
+            device_arg=getattr(a, "device", None),
+        )
+        return watcher.run()
+    finally:
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass
 
 
 def main(argv=None, env=None):
     argv = sys.argv[1:] if argv is None else argv
     a = parse_args(argv)
-    if env is None:  # real run: needs root and the real host
-        if os.geteuid() != 0:
+    if env is None:  # real run: needs root unless watching disposable custom bt_dir + state_dir
+        custom_sandbox = bool(getattr(a, "watch_pairing", False) and getattr(a, "bt_dir", None) and getattr(a, "state_dir", None))
+        if os.geteuid() != 0 and not custom_sandbox:
             sys.exit(f"[{TAG}] run as root: sudo bt-dualboot-sync {' '.join(argv)}")
-        env = real_env()
+        env = real_env(bt_dir=getattr(a, "bt_dir", None), state_dir=getattr(a, "state_dir", None))
+    elif getattr(a, "bt_dir", None) or getattr(a, "state_dir", None):
+        env = replace(
+            env,
+            bt_dir=getattr(a, "bt_dir", None) or env.bt_dir,
+            state_dir=getattr(a, "state_dir", None) or env.state_dir,
+        )
+    if getattr(a, "watch_pairing", False):
+        return run_pairing_watcher(a, env)
     return run_sync(a, env)
 
 

@@ -37,13 +37,16 @@ if [ ! -L "$STATE_DIR" ]; then
 fi
 
 if [ -z "$ROOT_DIR" ] || [ -n "${BT_SYNC_SYSTEMCTL:-}" ]; then
+    "$SYSTEMCTL" stop bt-dualboot-sync-trigger.service 2>/dev/null || true
+    "$SYSTEMCTL" disable bt-dualboot-sync-trigger.service 2>/dev/null || true
     "$SYSTEMCTL" stop bt-dualboot-sync.service 2>/dev/null || true
     "$SYSTEMCTL" disable bt-dualboot-sync.service 2>/dev/null || true
 fi
 
+rm -f "$SYSTEMD_DIR/bt-dualboot-sync-trigger.service"
 rm -f "$SYSTEMD_DIR/bt-dualboot-sync.service"
 shopt -s nullglob
-for link in "$SYSTEMD_DIR"/*.wants/bt-dualboot-sync.service; do
+for link in "$SYSTEMD_DIR"/*.wants/bt-dualboot-sync-trigger.service "$SYSTEMD_DIR"/*.wants/bt-dualboot-sync.service; do
     rm -f "$link"
 done
 shopt -u nullglob

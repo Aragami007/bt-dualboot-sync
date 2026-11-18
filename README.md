@@ -70,11 +70,11 @@ sudo bt-dualboot-sync --device /dev/nvme0n1p3  # Example: select the actual Wind
 Inspect service activity:
 
 ```bash
-systemctl status bt-dualboot-sync.service
-journalctl -u bt-dualboot-sync.service -b
+systemctl status bt-dualboot-sync.service bt-dualboot-sync-trigger.service
+journalctl -u bt-dualboot-sync.service -u bt-dualboot-sync-trigger.service -b
 ```
 
-`active (exited)` is expected for the current oneshot service with `RemainAfterExit=yes`.
+`active (exited)` is expected for the oneshot boot/shutdown service (`bt-dualboot-sync.service`) with `RemainAfterExit=yes`, while `bt-dualboot-sync-trigger.service` runs the sleeping `inotify` pairing watcher (`--watch-pairing`) that coalesces completed Ubuntu pairing changes and invokes `--pairing-trigger` without restarting Bluetooth (see `docs/pairing-trigger-spike.md`).
 
 ## How synchronization works
 
@@ -102,6 +102,7 @@ Boot ordering (`--boot`) runs synchronization before Bluetooth starts. Shutdown 
 | `/usr/local/sbin/bt-dualboot-sync` | Installed Python executable |
 | `/usr/local/lib/bt-dualboot-sync/win_patch.py` | In-place Windows hive rehearsal and byte patch module |
 | `/etc/systemd/system/bt-dualboot-sync.service` | Boot/shutdown service |
+| `/etc/systemd/system/bt-dualboot-sync-trigger.service` | Sleeping Ubuntu pairing watcher service (`--watch-pairing`) |
 | `/var/lib/bt-dualboot-sync/state.json` | Versioned v4 state, baselines, boot observations, and pending intents |
 | `/var/lib/bt-dualboot-sync/settings.json` | Persistent settings (such as pull-only mode) |
 | `/var/lib/bt-dualboot-sync/backups/SYSTEM-*` | Windows hive backups; latest five retained |

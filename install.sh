@@ -18,11 +18,12 @@ if [ -z "$ROOT_DIR" ]; then
     apt-get install -y chntpw ntfs-3g >/dev/null
 fi
 
-echo "==> Installing tool, library, and boot/shutdown service"
+echo "==> Installing tool, library, and boot/shutdown/trigger services"
 install -d -m 0755 "$SBINDIR" "$LIBDIR" "$SYSTEMD_DIR"
 install -m 0755 bt-dualboot-sync "$SBINDIR/bt-dualboot-sync"
 install -m 0644 win_patch.py "$LIBDIR/win_patch.py"
 install -m 0644 bt-dualboot-sync.service "$SYSTEMD_DIR/bt-dualboot-sync.service"
+install -m 0644 bt-dualboot-sync-trigger.service "$SYSTEMD_DIR/bt-dualboot-sync-trigger.service"
 
 if [ -e "$STATE_DIR/uninstall-skip-stop" ] || [ -L "$STATE_DIR/uninstall-skip-stop" ]; then
     rm -f "$STATE_DIR/uninstall-skip-stop"
@@ -35,8 +36,9 @@ fi
 
 if [ -z "$ROOT_DIR" ] || [ -n "${BT_SYNC_SYSTEMCTL:-}" ]; then
     "$SYSTEMCTL" daemon-reload
-    "$SYSTEMCTL" enable bt-dualboot-sync.service
+    "$SYSTEMCTL" enable bt-dualboot-sync.service bt-dualboot-sync-trigger.service
     "$SYSTEMCTL" restart bt-dualboot-sync.service   # activates the shutdown hook for this session
+    "$SYSTEMCTL" restart bt-dualboot-sync-trigger.service
 fi
 
 echo
