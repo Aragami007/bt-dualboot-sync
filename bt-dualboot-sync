@@ -23,7 +23,10 @@ Runs automatically at every Ubuntu boot and shutdown (systemd). Manual use, as r
   bt-dualboot-sync --dry-run       show what would change, change nothing
   bt-dualboot-sync --pull-only     only copy Windows -> Ubuntu (never write Windows)
   bt-dualboot-sync --set-pull-only / --unset-pull-only  persist pull-only mode
-  bt-dualboot-sync --create        also add devices paired only in Windows to Ubuntu
+  bt-dualboot-sync --create        also add devices paired only in Windows to Ubuntu (experimental; Type=4, PINLength=0)
+  bt-dualboot-sync --probe [DEV]   explicit bounded non-pairing setup probe for conflicting keys
+  bt-dualboot-sync --choose DEV --source windows|ubuntu [--confirm]
+                                   explicitly preview or commit per-device key resolution
   bt-dualboot-sync --no-restart    don't restart bluetooth.service after changing keys
   bt-dualboot-sync --device DEV    select a specific Windows NTFS partition
   bt-dualboot-sync --boot          systemd boot lifecycle run (10s default budget)
@@ -173,8 +176,143 @@ def boot_id():
         return f.read().strip()
 
 
-def no_probe(adapter, dev):
-    raise NotImplementedError("connection probing is not part of the v2 behaviour")
+def probe_connection(adapter, dev, bt_dir=None, run_fn=None, timeout=5.0):
+    """Bounded, non-pairing authenticated BR/EDR connection probe for Ubuntu's stored key.
+
+    Never pairs, trusts, or removes devices. Returns structured evidence dict where
+    `authenticated=True`, `classic_key_verified=True`, and `paired_newly=False` ONLY
+    when an active BR/EDR connection succeeds with an unchanged Ubuntu [LinkKey].
+    """
+    bt_root = bt_dir or BT_DIR
+    exec_run = run_fn or run
+    info_path = os.path.join(bt_root, adapter, dev, "info")
+
+    def _read_key_fp():
+        if not os.path.lexists(info_path):
+            return None
+        try:
+            raw = _read_text_nofollow(info_path)
+        except OSError:
+            return None
+        key, bad = parse_linux_link_key(raw)
+        if bad or not key:
+            return None
+        return key_fingerprint(key)
+
+    pre_fp = _read_key_fp()
+    if not pre_fp:
+        return {
+            "authenticated": False,
+            "classic_key_verified": False,
+            "paired_newly": False,
+            "reason": "missing or invalid Ubuntu [LinkKey] record",
+        }
+
+    try:
+        active = exec_run(["systemctl", "is-active", "--quiet", "bluetooth"], timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"authenticated": False, "classic_key_verified": False, "paired_newly": False, "reason": str(exc)}
+    if active.returncode != 0:
+        return {
+            "authenticated": False,
+            "classic_key_verified": False,
+            "paired_newly": False,
+            "reason": "bluetooth service is not running",
+        }
+
+    try:
+        info_res = exec_run(["bluetoothctl", "info", dev], timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"authenticated": False, "classic_key_verified": False, "paired_newly": False, "reason": str(exc)}
+    if info_res.returncode != 0 or not re.search(r"^\s*Paired:\s*yes\b", info_res.stdout, re.M | re.I):
+        return {
+            "authenticated": False,
+            "classic_key_verified": False,
+            "paired_newly": False,
+            "reason": "device is not paired in BlueZ",
+        }
+
+    try:
+        conn_res = exec_run(
+            ["bluetoothctl", "--timeout", str(max(1, int(timeout))), "connect", dev],
+            timeout=float(timeout) + 2.0,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "authenticated": False,
+            "classic_key_verified": False,
+            "paired_newly": False,
+            "reason": "connection probe timed out (device unavailable)",
+        }
+    except OSError as exc:
+        return {"authenticated": False, "classic_key_verified": False, "paired_newly": False, "reason": str(exc)}
+
+    combined = f"{conn_res.stdout or ''}\n{conn_res.stderr or ''}".strip()
+    low = combined.lower()
+    if "br-connection-key-missing" in low:
+        return {
+            "authenticated": False,
+            "classic_key_verified": False,
+            "paired_newly": False,
+            "reason": "br-connection-key-missing",
+        }
+    if conn_res.returncode != 0 or "failed to connect" in low or "not available" in low:
+        last_line = combined.splitlines()[-1] if combined else f"connect exited {conn_res.returncode}"
+        return {
+            "authenticated": False,
+            "classic_key_verified": False,
+            "paired_newly": False,
+            "reason": last_line,
+        }
+
+    post_fp = _read_key_fp()
+    if post_fp != pre_fp:
+        return {
+            "authenticated": False,
+            "classic_key_verified": False,
+            "paired_newly": True,
+            "reason": "Ubuntu [LinkKey] changed during probe (new pairing occurred)",
+        }
+
+    try:
+        post_info = exec_run(["bluetoothctl", "info", dev], timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        post_info = None
+    if not post_info or post_info.returncode != 0 or not re.search(r"^\s*Connected:\s*yes\b", post_info.stdout, re.M | re.I):
+        return {
+            "authenticated": False,
+            "classic_key_verified": False,
+            "paired_newly": False,
+            "reason": "device did not remain connected after probe",
+        }
+
+    try:
+        mgmt_res = exec_run(["btmgmt", "con"], timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        mgmt_res = None
+    has_bredr = False
+    if mgmt_res and mgmt_res.returncode == 0:
+        for line in (mgmt_res.stdout or "").splitlines():
+            if dev.upper() in line.upper() and "BR/EDR" in line.upper():
+                has_bredr = True
+                break
+    if not has_bredr:
+        return {
+            "authenticated": True,
+            "classic_key_verified": False,
+            "paired_newly": False,
+            "reason": "cannot prove classic BR/EDR link key was used (btmgmt BR/EDR confirmation missing)",
+        }
+
+    return {
+        "authenticated": True,
+        "classic_key_verified": True,
+        "paired_newly": False,
+        "candidate": "ubuntu",
+        "adapter": adapter,
+        "device": dev,
+        "key_fingerprint": pre_fp,
+    }
 
 
 @dataclass
@@ -217,7 +355,7 @@ class Env:
 
 def real_env():
     return Env(bt_dir=BT_DIR, state_dir=STATE_DIR, run=run, mount=WindowsMount, bluez=Bluez(),
-               now=time.time, boot_id=boot_id, probe=no_probe, log=log,
+               now=time.time, boot_id=boot_id, probe=probe_connection, log=log,
                discover_volumes=discover_volumes, lock=exclusive_sync_lock)
 
 
@@ -1606,6 +1744,16 @@ def _is_valid_v4_state(data):
                 return False
             if not (isinstance(pend.get("target_key"), str) and KEY_RE.match(pend["target_key"])):
                 return False
+        pe = ds.get("probe_evidence")
+        if pe is not None:
+            if not isinstance(pe, dict):
+                return False
+            if pe.get("candidate") not in ("windows", "ubuntu"):
+                return False
+            if pe.get("authenticated") is not True or pe.get("classic_key_verified") is not True or pe.get("paired_newly") is not False:
+                return False
+            if not isinstance(pe.get("key_fingerprint"), str) or not pe["key_fingerprint"].startswith("sha256:"):
+                return False
     for sid, snap in snaps.items():
         if not isinstance(sid, str) or not SID_RE.match(sid) or not isinstance(snap, dict):
             return False
@@ -1891,6 +2039,20 @@ def parse_args(argv):
     ap.add_argument("--create", action="store_true")
     ap.add_argument("--no-restart", action="store_true")
     ap.add_argument("--device", help="Windows partition (auto-detected)")
+    ap.add_argument("--choose", metavar="DEVICE",
+                    help="Explicitly resolve one conflicting device (MAC or ADAPTER/DEVICE); preview unless --confirm is passed")
+    ap.add_argument("--source", "--from", dest="choose_source", choices=("windows", "ubuntu"),
+                    help="Authoritative source OS for --choose (windows or ubuntu)")
+    ap.add_argument("--confirm", "--yes", dest="confirm", action="store_true",
+                    help="Commit an explicit --choose resolution after preview and revalidation")
+    ap.add_argument("--preview-token", metavar="TOKEN",
+                    help="Preview token from --choose preview to verify preconditions did not change")
+    ap.add_argument("--expected-source", metavar="FINGERPRINT",
+                    help="Expected redacted source key fingerprint (sha256:...) for --choose --confirm")
+    ap.add_argument("--expected-target", metavar="FINGERPRINT",
+                    help="Expected redacted target key fingerprint (sha256:...) for --choose --confirm")
+    ap.add_argument("--probe", nargs="?", const="__ALL__", default=None, metavar="DEVICE",
+                    help="Explicit bounded non-pairing setup probe to test the active Ubuntu candidate")
     return ap.parse_args(argv)
 
 
@@ -2319,16 +2481,56 @@ def _format_timestamp(ts):
     return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(ts))
 
 
-def _device_remedy(act, reason):
+def _probe_evidence_matches(ds, w, l, cur_inst_id):
+    pe = ds.get("probe_evidence") if isinstance(ds, dict) else None
+    if not isinstance(pe, dict):
+        return None
+    cand = pe.get("candidate")
+    if cand not in ("windows", "ubuntu"):
+        return None
+    if pe.get("authenticated") is not True or pe.get("classic_key_verified") is not True or pe.get("paired_newly") is not False:
+        return None
+    if pe.get("installation_id") != cur_inst_id:
+        return None
+    cand_key = l if cand == "ubuntu" else w
+    other_key = w if cand == "ubuntu" else l
+    if not cand_key or not other_key:
+        return None
+    if pe.get("key_fingerprint") != key_fingerprint(cand_key):
+        return None
+    if pe.get("counterpart_fingerprint") != key_fingerprint(other_key):
+        return None
+    return cand
+
+
+def _device_remedy(act, reason, dev=None, sid=None, ds=None, w=None, l=None, cur_inst_id=None):
     if act == "blocked_intent":
         return "inspect state and resolve incomplete write intent before retrying"
     if "installation identity changed" in reason:
         return "reconnect original Windows partition or inspect with: sudo bt-dualboot-sync --status"
     if "invalid" in reason:
-        return "remove and re-pair the device in the OS with the invalid record"
+        return "remove and pair the device once in the OS with the invalid record"
     if "ControlSet" in reason:
         return "boot Windows and perform a full shutdown so Select\\Current is readable"
-    return "re-pair the device in one OS or run: sudo bt-dualboot-sync --status"
+    target_arg = dev or "<DEVICE>"
+    cand = _probe_evidence_matches(ds, w, l, cur_inst_id) if (sid and w and l) else None
+    if cand:
+        src_key = l if cand == "ubuntu" else w
+        tgt_key = w if cand == "ubuntu" else l
+        tok = _compute_choose_preview_token(sid, cand, cur_inst_id, src_key, tgt_key)
+        return (
+            f"probe verified {cand}; preview 'sudo bt-dualboot-sync --choose {target_arg} --source {cand}' "
+            f"or apply with: sudo bt-dualboot-sync --choose {target_arg} --source {cand} --confirm --preview-token {tok}"
+        )
+    if "ambiguous" in reason:
+        return (
+            f"run 'sudo bt-dualboot-sync --probe {target_arg}' to test the active Ubuntu candidate, "
+            f"or preview a manual choice with 'sudo bt-dualboot-sync --choose {target_arg} --source windows|ubuntu'"
+        )
+    return (
+        f"pair once in each OS or preview explicit resolution with: "
+        f"sudo bt-dualboot-sync --choose {target_arg} --source windows|ubuntu"
+    )
 
 
 def _log_readiness_header(log, cur_inst_id, selected_vol, state, persistent_pull_only, a_pull_only,
@@ -2352,14 +2554,28 @@ def _log_readiness_header(log, cur_inst_id, selected_vol, state, persistent_pull
     log(f"Windows writes: {writes_state}")
 
 
-def _format_status_line(act, dec, ds, now, ble_present, safety_ok, safety_reasons, effective_pull_only):
+def _missing_guidance(reason):
+    if reason == "paired in Ubuntu only":
+        return "paired in Ubuntu only (pair once in Windows; Windows device records are never created automatically)"
+    if reason == "paired in Windows only":
+        return (
+            "paired in Windows only (pair once in Ubuntu; or use experimental --create to build a minimal "
+            "Ubuntu record with assumed Type=4, PINLength=0)"
+        )
+    if reason == "device record removed":
+        return "device record removed (pair again in that OS to re-enable sync; deletions are not propagated)"
+    return reason
+
+
+def _format_status_line(act, dec, ds, now, ble_present, safety_ok, safety_reasons, effective_pull_only,
+                        dev=None, sid=None, w=None, l=None, cur_inst_id=None):
     pend = ds.get("pending")
     if ble_present and dec.get("action") == "missing" and not dec.get("w_or_l"):
         return "unsupported (BLE-only device; classic BR/EDR key sync is unsupported)"
     if ble_present and act in ("in_sync", "missing"):
         if act == "in_sync":
             return "partially_supported (classic key in sync; BLE keys present and unsupported)"
-        return f"partially_supported ({dec['reason']}; BLE keys unsupported)"
+        return f"partially_supported ({_missing_guidance(dec['reason'])}; BLE keys unsupported)"
     if act == "push":
         if pend and pend.get("direction") == "push":
             age = _format_age(now - pend["created_at"])
@@ -2381,12 +2597,13 @@ def _format_status_line(act, dec, ds, now, ble_present, safety_ok, safety_reason
             return f"import_pending (age: {age}, reason: {pend.get('reason') or dec['reason']})"
         return "Windows is newer -> will copy to Ubuntu"
     if act in ("needs_attention", "blocked_intent"):
-        remedy = _device_remedy(act, dec["reason"])
-        return f"{act} (reason: {dec['reason']}; remedy: {remedy})"
+        remedy = _device_remedy(act, dec["reason"], dev=dev, sid=sid, ds=ds, w=w, l=l, cur_inst_id=cur_inst_id)
+        ble_note = "; BLE keys unsupported" if ble_present else ""
+        return f"{act} (reason: {dec['reason']}{ble_note}; remedy: {remedy})"
     return {
         "in_sync": "in sync",
-        "create": "Windows only -> will add to Ubuntu",
-        "missing": dec["reason"],
+        "create": "Windows only -> will add to Ubuntu (experimental --create; assumed Type=4, PINLength=0)",
+        "missing": _missing_guidance(dec["reason"]),
     }[act]
 
 
@@ -2425,11 +2642,536 @@ def _with_budgeted_env(env, budget):
     return replace(env, **updates)
 
 
+def _short_fp(key):
+    return key_fingerprint(key)[:23] + "..."
+
+
+def _compute_choose_preview_token(sid, source, inst_id, src_key, tgt_key):
+    payload = f"{sid}|{source}|{inst_id or ''}|{key_fingerprint(src_key)}|{key_fingerprint(tgt_key)}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def _resolve_device_target(target_arg, all_sids):
+    """Resolve a MAC or ADAPTER/DEVICE argument against discovered SIDs.
+
+    Returns (sid_or_None, error_message_or_None).
+    """
+    raw = (target_arg or "").strip().upper()
+    if SID_RE.match(raw):
+        if raw in all_sids:
+            return raw, None
+        return None, f"device {raw} not found in Windows or Ubuntu records"
+    if MAC_RE.match(raw):
+        matches = sorted(sid for sid in all_sids if sid.split("/", 1)[1] == raw)
+        if len(matches) == 1:
+            return matches[0], None
+        if len(matches) > 1:
+            return None, (
+                f"device MAC {raw} exists on multiple adapters ({', '.join(matches)}); "
+                "specify ADAPTER/DEVICE explicitly"
+            )
+        return None, f"device {raw} not found in Windows or Ubuntu records"
+    return None, f"invalid device identifier {target_arg!r}; expected AA:BB:CC:DD:EE:FF or ADAPTER/DEVICE"
+
+
+def _fingerprint_matches(actual_key, expected):
+    if not expected:
+        return True
+    exp = expected.strip().lower()
+    if exp.endswith("..."):
+        exp = exp[:-3]
+    full_fp = key_fingerprint(actual_key).lower()
+    raw_hex = full_fp.split(":", 1)[1]
+    return full_fp.startswith(exp) or raw_hex.startswith(exp)
+
+
+def _validate_mode_args(a, log):
+    choose = getattr(a, "choose", None)
+    probe = getattr(a, "probe", None)
+    source = getattr(a, "choose_source", None)
+    confirm = getattr(a, "confirm", False)
+    token = getattr(a, "preview_token", None)
+    exp_src = getattr(a, "expected_source", None)
+    exp_tgt = getattr(a, "expected_target", None)
+    if choose and probe:
+        log("error: --choose and --probe cannot be combined")
+        return False
+    if probe:
+        bad_probe = [
+            flag for flag, active in (
+                ("--status", a.status),
+                ("--dry-run", a.dry_run),
+                ("--boot", a.boot),
+                ("--shutdown", a.shutdown),
+                ("--install-init", a.install_init),
+                ("--create", a.create),
+                ("--set-pull-only", a.set_pull_only),
+                ("--unset-pull-only", a.unset_pull_only),
+            ) if active
+        ]
+        if bad_probe:
+            log(f"error: --probe cannot be combined with {', '.join(bad_probe)}")
+            return False
+    if not choose:
+        if any(x for x in (source, confirm, token, exp_src, exp_tgt)):
+            log("error: --source, --confirm, --preview-token, and --expected-* require --choose DEVICE")
+            return False
+        return True
+    if not source:
+        log("error: --choose requires --source windows|ubuntu")
+        return False
+    bad_combo = [
+        flag for flag, active in (
+            ("--status", a.status),
+            ("--boot", a.boot),
+            ("--shutdown", a.shutdown),
+            ("--install-init", a.install_init),
+            ("--create", a.create),
+            ("--set-pull-only", a.set_pull_only),
+            ("--unset-pull-only", a.unset_pull_only),
+        ) if active
+    ]
+    if bad_combo:
+        log(f"error: --choose cannot be combined with {', '.join(bad_combo)}")
+        return False
+    return True
+
+
+def _evaluate_probe_result(res, adapter, dev, w, l):
+    """Validate bounded probe evidence strictly.
+
+    A probe establishes a working candidate ONLY when it positively proves
+    authenticated use of that classic link key without creating a new pairing.
+    Returns (ok_bool, candidate_or_None, cand_key_or_None, reason_or_None).
+    """
+    if not isinstance(res, dict):
+        return False, None, None, "probe could not prove authenticated use of classic link key"
+    if res.get("paired_newly") is not False:
+        return False, None, None, "probe created or could not rule out a new pairing (unresolved)"
+    if res.get("authenticated") is not True or res.get("classic_key_verified") is not True:
+        reason = res.get("reason") or res.get("error") or "probe did not verify authenticated classic link key"
+        return False, None, None, str(reason)
+    res_ad = res.get("adapter")
+    res_dev = res.get("device")
+    if res_ad and res_ad.upper() != adapter.upper():
+        return False, None, None, "probe adapter mismatch (unresolved)"
+    if res_dev and res_dev.upper() != dev.upper():
+        return False, None, None, "probe device mismatch (unresolved)"
+    cand = res.get("candidate") or "ubuntu"
+    if cand not in ("ubuntu", "windows"):
+        return False, None, None, f"invalid probe candidate {cand!r} (unresolved)"
+    cand_key = l if cand == "ubuntu" else w
+    if not cand_key or not KEY_RE.match(cand_key):
+        return False, None, None, f"probed {cand} candidate has no valid classic key"
+    fp_claim = res.get("key_fingerprint") or res.get("key_sha256")
+    if fp_claim is not None:
+        if not isinstance(fp_claim, str) or not _fingerprint_matches(cand_key, fp_claim):
+            return False, None, None, "probe key fingerprint does not match stored candidate (unresolved)"
+    return True, cand, cand_key, None
+
+
+def _all_discovered_sids(wkeys, lkeys, winvalid, linvalid, wble, lble, devices):
+    return sorted(
+        set(_flat_keys(wkeys)) | set(_flat_keys(lkeys))
+        | {f"{ad}/{dv}" for ad, devs in winvalid.items() for dv in devs}
+        | {f"{ad}/{dv}" for ad, devs in linvalid.items() for dv in devs}
+        | {f"{ad}/{dv}" for ad, devs in wble.items() for dv in devs}
+        | {f"{ad}/{dv}" for ad, devs in lble.items() for dv in devs}
+        | set(devices)
+    )
+
+
+def _execute_probe(a, env, state, lkeys, linvalid, lble, wkeys, winvalid, wble,
+                   clean_hive, hive_usable, win_trusted, cur_boot_id, cur_inst_id,
+                   installation_changed, is_boot_run):
+    """Run an explicit bounded setup probe without touching Windows or Ubuntu pairing stores."""
+    log = env.log
+    devices = state.setdefault("devices", {})
+    all_sids = _all_discovered_sids(wkeys, lkeys, winvalid, linvalid, wble, lble, devices)
+
+    if a.probe != "__ALL__":
+        sid, res_err = _resolve_device_target(a.probe, all_sids)
+        if res_err:
+            log(f"error: {res_err}")
+            log("exit category: error")
+            return EXIT_ERROR
+        target_sids = [sid]
+    else:
+        target_sids = []
+        for sid in all_sids:
+            adapter, dev = sid.split("/", 1)
+            w = wkeys.get(adapter, {}).get(dev)
+            l = lkeys.get(adapter, {}).get(dev)
+            ds = devices.setdefault(sid, {"baseline": None, "pending": None})
+            ds.setdefault("baseline", None)
+            ds.setdefault("pending", None)
+            dec = decide_device(
+                sid=sid, w=w, l=l,
+                w_invalid=(dev in winvalid.get(adapter, set())),
+                l_invalid=(dev in linvalid.get(adapter, set())),
+                win_trusted=win_trusted, clean_hive=clean_hive, hive_usable=hive_usable,
+                installation_changed=installation_changed, cur_boot_id=cur_boot_id,
+                is_boot_run=is_boot_run, cur_inst_id=cur_inst_id, ds=ds,
+                snap=state.get("session_snapshot", {}).get(sid),
+                top_write_intent=state.get("write_intent"), create=False,
+            )
+            if dec["action"] == "needs_attention":
+                target_sids.append(sid)
+
+    if not target_sids:
+        log("no unresolved devices require setup probing")
+        log("exit category: complete")
+        return EXIT_COMPLETE
+
+    if installation_changed:
+        log("error: Windows installation identity changed; refusing setup probe without explicit re-selection")
+        state["last_outcome"] = "needs_attention"
+        save_state(env, state)
+        log("exit category: needs_attention")
+        return EXIT_NEEDS_ATTENTION
+    if not hive_usable:
+        log("error: active Windows ControlSet is unreadable; cannot evaluate candidates")
+        state["last_outcome"] = "needs_attention"
+        save_state(env, state)
+        log("exit category: needs_attention")
+        return EXIT_NEEDS_ATTENTION
+    if not clean_hive:
+        log("error: Windows hive was not shut down cleanly; boot and fully shut down Windows before probing")
+        state["last_outcome"] = "needs_attention"
+        save_state(env, state)
+        log("exit category: needs_attention")
+        return EXIT_NEEDS_ATTENTION
+
+    unresolved = False
+    for sid in target_sids:
+        adapter, dev = sid.split("/", 1)
+        name = device_name(env, adapter, dev)
+        ds = devices.setdefault(sid, {"baseline": None, "pending": None})
+        ds.setdefault("baseline", None)
+        ds.setdefault("pending", None)
+        w = wkeys.get(adapter, {}).get(dev)
+        l = lkeys.get(adapter, {}).get(dev)
+        w_inv = dev in winvalid.get(adapter, set())
+        l_inv = dev in linvalid.get(adapter, set())
+        ble_present = (dev in wble.get(adapter, set())) or (dev in lble.get(adapter, set()))
+
+        if _intent_blocks_device(state.get("write_intent"), sid):
+            log(f"{name} ({sid}): needs_attention — incomplete write_intent blocks resolution")
+            ds["outcome"] = "needs_attention"
+            unresolved = True
+            continue
+        if ble_present and w is None and l is None and not w_inv and not l_inv:
+            log(f"{name} ({sid}): unsupported (BLE-only device; classic BR/EDR key sync only)")
+            ds["outcome"] = "unsupported"
+            continue
+        if w_inv or l_inv:
+            ds.pop("probe_evidence", None)
+            ds["outcome"] = "needs_attention"
+            if w_inv and l_inv:
+                why = "both Windows and Ubuntu pairing records are invalid"
+            elif l_inv:
+                why = "Ubuntu pairing record is invalid (never inferring Windows validity from Ubuntu failure)"
+            else:
+                why = "Windows pairing record is invalid"
+            log(f"{name} ({sid}): needs_attention — {why}; remove and pair once in each OS")
+            unresolved = True
+            continue
+        if w is None or l is None:
+            ds.pop("probe_evidence", None)
+            if w is None and l is None:
+                log(f"{name} ({sid}): missing in both OSes — pair once in each OS first")
+            elif w is None:
+                log(f"{name} ({sid}): paired in Ubuntu only — pair once in Windows (Windows records are never created)")
+            else:
+                log(
+                    f"{name} ({sid}): paired in Windows only — pair once in Ubuntu "
+                    "(or use experimental --create, which uses assumed Type=4, PINLength=0)"
+                )
+            ds["outcome"] = "missing"
+            unresolved = True
+            continue
+        if w == l:
+            ds.pop("probe_evidence", None)
+            log(f"{name} ({sid}): keys already match ({_short_fp(w)})")
+            ds["baseline"] = w
+            ds["outcome"] = "partially_supported" if ble_present else "in_sync"
+            continue
+
+        try:
+            raw_res = env.probe(adapter, dev)
+        except Exception as exc:
+            raw_res = {
+                "authenticated": False,
+                "classic_key_verified": False,
+                "paired_newly": False,
+                "reason": f"probe error ({exc})",
+            }
+
+        ok, cand, cand_key, fail_reason = _evaluate_probe_result(raw_res, adapter, dev, w, l)
+        if not ok:
+            ds.pop("probe_evidence", None)
+            ds["outcome"] = "needs_attention"
+            ds["probe_last_failure"] = {"reason": fail_reason, "at": env.now(), "boot_id": cur_boot_id}
+            log(
+                f"{name} ({sid}): needs_attention — probe unresolved ({fail_reason}); "
+                "failed probe never proves Windows is valid (device may accept neither key); "
+                f"re-pair in one OS or run 'sudo bt-dualboot-sync --choose {dev} --source windows|ubuntu'"
+            )
+            unresolved = True
+            continue
+
+        other_os = "windows" if cand == "ubuntu" else "ubuntu"
+        other_key = w if cand == "ubuntu" else l
+        ds["probe_evidence"] = {
+            "candidate": cand,
+            "key_fingerprint": key_fingerprint(cand_key),
+            "counterpart_fingerprint": key_fingerprint(other_key),
+            "installation_id": cur_inst_id,
+            "boot_id": cur_boot_id,
+            "verified_at": env.now(),
+            "authenticated": True,
+            "classic_key_verified": True,
+            "paired_newly": False,
+        }
+        ds.pop("probe_last_failure", None)
+        tok = _compute_choose_preview_token(sid, cand, cur_inst_id, cand_key, other_key)
+        log(
+            f"{name} ({sid}): probe verified {cand} candidate ({key_fingerprint(cand_key)}) "
+            "via authenticated classic link key without new pairing"
+        )
+        log(f"  {other_os.capitalize()} pairing record was NOT modified.")
+        log(
+            f"  to preview or apply: sudo bt-dualboot-sync --choose {dev} --source {cand} "
+            f"--confirm --preview-token {tok}"
+        )
+
+    state["last_outcome"] = "needs_attention" if unresolved else "complete"
+    save_state(env, state)
+    cat = "needs_attention" if unresolved else "complete"
+    log(f"exit category: {cat}")
+    return EXIT_NEEDS_ATTENTION if unresolved else EXIT_COMPLETE
+
+
+def _execute_choose(a, env, wm, state, lkeys, linvalid, lble, wkeys, winvalid, wble,
+                    lsnaps, cs, clean_hive, hive_usable, safety_checks, safety_ok,
+                    safety_reasons, effective_pull_only, persistent_pull_only,
+                    cur_boot_id, cur_inst_id, installation_changed, pre_hive_sha256,
+                    preview_only, budget):
+    log = env.log
+    devices = state.setdefault("devices", {})
+    all_sids = _all_discovered_sids(wkeys, lkeys, winvalid, linvalid, wble, lble, devices)
+    sid, res_err = _resolve_device_target(a.choose, all_sids)
+    if res_err:
+        log(f"error: {res_err}")
+        log("exit category: error")
+        return EXIT_ERROR
+
+    adapter, dev = sid.split("/", 1)
+    name = device_name(env, adapter, dev)
+    ds = devices.setdefault(sid, {"baseline": None, "pending": None})
+    ds.setdefault("baseline", None)
+    ds.setdefault("pending", None)
+
+    w = wkeys.get(adapter, {}).get(dev)
+    l = lkeys.get(adapter, {}).get(dev)
+    w_inv = dev in winvalid.get(adapter, set())
+    l_inv = dev in linvalid.get(adapter, set())
+    ble_present = (dev in wble.get(adapter, set())) or (dev in lble.get(adapter, set()))
+    source = a.choose_source
+    target = "ubuntu" if source == "windows" else "windows"
+
+    def _refuse(msg, cat="needs_attention", exit_code=EXIT_NEEDS_ATTENTION):
+        log(f"{name} ({sid}): choose refused — {msg}")
+        if not preview_only:
+            ds["outcome"] = "needs_attention" if cat == "needs_attention" else cat
+            state["last_outcome"] = cat
+            save_state(env, state)
+        log(f"exit category: {cat}")
+        return exit_code
+
+    if _intent_blocks_device(state.get("write_intent"), sid) or (
+            isinstance(state.get("write_intent"), dict)
+            and state["write_intent"].get("status") not in (None, "complete")
+            and target == "windows"):
+        return _refuse("incomplete write_intent blocks modification; resolve recovery first",
+                       cat="needs_attention", exit_code=EXIT_NEEDS_ATTENTION)
+    if installation_changed:
+        return _refuse("Windows installation identity changed; reconnect original partition or verify selection")
+    if not hive_usable:
+        return _refuse("active Windows ControlSet is unreadable")
+    if not clean_hive:
+        return _refuse("Windows hive was not shut down cleanly; boot and fully shut down Windows first")
+    if w_inv or l_inv:
+        which = "Ubuntu" if l_inv else "Windows"
+        return _refuse(f"invalid {which} pairing record; remove and pair once in {which} first")
+    if ble_present and w is None and l is None:
+        return _refuse("BLE-only device is unsupported (classic BR/EDR link keys only)")
+    if w is None or l is None:
+        if w is None and l is None:
+            return _refuse("device record missing in both OSes; pair once in each OS first")
+        if w is None:
+            return _refuse("missing Windows pairing record; pair once in Windows (Windows records are never created)")
+        return _refuse(
+            "missing Ubuntu pairing record; pair once in Ubuntu (or use experimental --create, "
+            "which uses assumed Type=4, PINLength=0)"
+        )
+
+    src_key = w if source == "windows" else l
+    tgt_key = l if source == "windows" else w
+    token = _compute_choose_preview_token(sid, source, cur_inst_id, src_key, tgt_key)
+
+    # Preview always prints before either returning (preview-only) or committing.
+    log(f"Preview --choose for {name} ({sid}):")
+    log(f"  action: {source} -> {target} (will modify {'Ubuntu /var/lib/bluetooth record' if target == 'ubuntu' else 'Windows SYSTEM registry hive'})")
+    log(f"  source ({source}) key fingerprint: {key_fingerprint(src_key)}")
+    log(f"  target ({target}) current fingerprint: {key_fingerprint(tgt_key)}")
+    if ble_present:
+        log("  note: BLE keys are also present and unsupported; only the classic BR/EDR link key will be updated")
+    if target == "ubuntu":
+        bluez_active = env.bluez.is_active()
+        if bluez_active and a.no_restart:
+            log("  requirement: BlueZ is active and --no-restart is set (commit will refuse until BlueZ can be stopped)")
+        elif bluez_active:
+            log("  requirement: BlueZ will be stopped before updating Ubuntu, re-verified, and restored afterward")
+        else:
+            log("  requirement: BlueZ is stopped; Ubuntu record will be updated safely in place")
+    else:
+        if effective_pull_only:
+            why = "persistent pull-only" if persistent_pull_only and not a.pull_only else "--pull-only"
+            log(f"  requirement: blocked by {why}")
+        elif not safety_ok:
+            log(f"  requirement: blocked by Windows safety policy ({'; '.join(safety_reasons)})")
+        else:
+            log("  requirement: all 6 Windows safety checks passed; will rehearse with reged -N, back up, record write_intent, and patch in place")
+
+    # Verify preview preconditions if caller passed token or expected fingerprints.
+    if a.preview_token and a.preview_token != token:
+        return _refuse(
+            f"preconditions changed since preview (preview-token mismatch; re-run preview without --confirm)"
+        )
+    if a.expected_source and not _fingerprint_matches(src_key, a.expected_source):
+        return _refuse("preconditions changed since preview (source key fingerprint changed; re-run preview)")
+    if a.expected_target and not _fingerprint_matches(tgt_key, a.expected_target):
+        return _refuse("preconditions changed since preview (target key fingerprint changed; re-run preview)")
+
+    if w == l:
+        log(f"  status: keys already match ({_short_fp(w)})")
+        if preview_only:
+            return EXIT_COMPLETE
+        ds["baseline"] = w
+        ds["pending"] = None
+        ds.pop("probe_evidence", None)
+        ds["last_synced_at"] = env.now()
+        ds["outcome"] = "partially_supported" if ble_present else "in_sync"
+        _update_session_snapshots(state, False, cur_boot_id, env.now(), lkeys, wkeys, True, {sid: w}, {})
+        if not any(d.get("pending") or d.get("outcome") in ("needs_attention", "blocked_intent") for d in devices.values()):
+            state["last_successful_sync_at"] = env.now()
+            state["last_outcome"] = "complete"
+        save_state(env, state)
+        log("exit category: complete")
+        return EXIT_COMPLETE
+
+    if preview_only:
+        log(f"  to commit this exact choice, run:")
+        log(f"    sudo bt-dualboot-sync --choose {dev} --source {source} --confirm --preview-token {token}")
+        return EXIT_COMPLETE
+
+    # Commit path (under exclusive_sync_lock, with fresh revalidation)
+    if target == "windows":
+        if effective_pull_only:
+            return _refuse("pull-only mode blocks Windows writes")
+        if not safety_ok:
+            return _refuse(f"Windows safety policy failed ({'; '.join(safety_reasons)})")
+        if budget is not None and budget.near_deadline():
+            return _refuse("attempt budget near deadline; refusing Windows commit")
+        pushes = [(adapter, dev, src_key, tgt_key, sid, f"explicit --choose --source {source}", ble_present)]
+        ok_push = push_to_windows(
+            env, wm, cs, pushes,
+            False, safety_ok=safety_ok, safety_reasons=safety_reasons,
+            protected_backups=_collect_protected_backups(state),
+            state=state,
+            cur_boot_id=cur_boot_id,
+            cur_inst_id=cur_inst_id,
+            lsnaps=lsnaps,
+            expected_hive_sha256=pre_hive_sha256,
+            budget=budget,
+        )
+        if not ok_push:
+            intent_active = (
+                isinstance(state.get("write_intent"), dict)
+                and state["write_intent"].get("status") not in (None, "complete")
+            )
+            if intent_active:
+                ds["outcome"] = "blocked_intent"
+            else:
+                ds["outcome"] = "needs_attention"
+            state["last_outcome"] = "needs_attention"
+            save_state(env, state)
+            log("exit category: needs_attention")
+            return EXIT_NEEDS_ATTENTION
+        state["write_intent"] = None
+        ds["baseline"] = src_key
+        ds["pending"] = None
+        ds.pop("probe_evidence", None)
+        ds["last_synced_at"] = env.now()
+        ds["outcome"] = "partially_supported" if ble_present else "in_sync"
+        _update_session_snapshots(state, False, cur_boot_id, env.now(), lkeys, wkeys, True, {}, {sid: src_key})
+    else:
+        if a.no_restart and env.bluez.is_active():
+            return _refuse("BlueZ is active and --no-restart prevents stopping it for safe Ubuntu write")
+        if budget is not None and budget.near_deadline():
+            return _refuse("attempt budget near deadline; refusing Ubuntu commit")
+        dec = {"action": "pull", "reason": f"explicit --choose --source {source}"}
+        linux_updates = [(adapter, dev, src_key, tgt_key, sid, dec, ble_present, False)]
+        imported = {}
+        pulled, linux_att = _apply_linux_updates(
+            a, env, state, devices, linux_updates, lsnaps, cur_boot_id, cur_inst_id,
+            True, clean_hive, hive_usable, installation_changed, False, imported,
+        )
+        if linux_att or pulled != 1 or sid not in imported:
+            # Ensure explicit choose does not leave an unexpected pending pull if aborted mid-stop.
+            if ds.get("outcome") not in ("in_sync", "partially_supported"):
+                ds["pending"] = None
+                ds["outcome"] = "needs_attention"
+            state["last_outcome"] = "needs_attention"
+            save_state(env, state)
+            log("exit category: needs_attention")
+            return EXIT_NEEDS_ATTENTION
+        ds.pop("probe_evidence", None)
+        _update_session_snapshots(state, False, cur_boot_id, env.now(), lkeys, wkeys, True, imported, {})
+
+    has_pending = any(
+        (d.get("pending") is not None) or (d.get("outcome") in ("pending_push", "pending_pull", "deferred_dirty"))
+        for d in devices.values()
+    )
+    has_attention = any(
+        d.get("outcome") in ("needs_attention", "blocked_intent")
+        for d in devices.values()
+    )
+    if has_attention:
+        exit_cat = "needs_attention"
+    elif has_pending:
+        exit_cat = "pending"
+    else:
+        exit_cat = "complete"
+        state["last_successful_sync_at"] = env.now()
+    state["last_outcome"] = exit_cat
+    if os.path.lexists(env.backup_dir) and not os.path.islink(env.backup_dir):
+        _prune_linux_backups(env.backup_dir, _collect_protected_backups(state))
+    save_state(env, state)
+    log(f"choose complete: {name} ({sid}) resolved from {source} (exit category: {exit_cat})")
+    return EXIT_COMPLETE
+
+
 def run_sync(a, env):
     """The one synchronization engine. Every entry point (boot, shutdown, manual, status)
     calls this with parsed args and an Env; nothing here reads the host except through env."""
     log = env.log
-    inspect_only = a.status or a.dry_run
+    if not _validate_mode_args(a, log):
+        log("exit category: error")
+        return EXIT_ERROR
+    choose_preview = bool(getattr(a, "choose", None) and (not getattr(a, "confirm", False) or a.dry_run))
+    inspect_only = a.status or a.dry_run or choose_preview
     if getattr(a, "set_pull_only", False) or getattr(a, "unset_pull_only", False):
         if inspect_only:
             log("error: --set-pull-only / --unset-pull-only cannot be combined with --status or --dry-run")
@@ -2500,7 +3242,12 @@ def _run_sync_body(a, env, inspect_only, budget=None):
         log(f"error: {settings_err}; failing closed (pull-only enforced, Windows writes blocked)")
     persistent_pull_only = bool(settings.get("pull_only"))
     effective_pull_only = bool(a.pull_only or persistent_pull_only or settings_err)
-    mount_write = not (inspect_only or effective_pull_only)
+    mount_write = not (
+        inspect_only
+        or effective_pull_only
+        or bool(getattr(a, "probe", None))
+        or (getattr(a, "choose", None) and getattr(a, "choose_source", None) == "windows")
+    )
     state, state_meta = load_state(env)
     if state_meta["kind"] == "symlink":
         log(f"error: {state_meta.get('error', 'symlink state path refused')}")
@@ -2660,6 +3407,22 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                             fs_ok, fs_detail, write_requested=mount_write,
                         )
 
+            if getattr(a, "probe", None):
+                return _execute_probe(
+                    a, env, state, lkeys, linvalid, lble, wkeys, winvalid, wble,
+                    clean_hive, hive_usable, win_trusted, cur_boot_id, cur_inst_id,
+                    installation_changed, is_boot_run,
+                )
+
+            if getattr(a, "choose", None):
+                return _execute_choose(
+                    a, env, wm, state, lkeys, linvalid, lble, wkeys, winvalid, wble,
+                    lsnaps, cs, clean_hive, hive_usable, safety_checks, safety_ok,
+                    safety_reasons, effective_pull_only, persistent_pull_only,
+                    cur_boot_id, cur_inst_id, installation_changed, pre_hive_sha256,
+                    preview_only=inspect_only, budget=budget,
+                )
+
             devices = state.setdefault("devices", {})
             state_adapters = {sid.split("/", 1)[0] for sid in devices}
             all_adapters = sorted(
@@ -2702,7 +3465,8 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                         if is_ble_only:
                             dec["w_or_l"] = False
                         status_msg = _format_status_line(
-                            act, dec, ds, env.now(), ble_present, safety_ok, safety_reasons, effective_pull_only
+                            act, dec, ds, env.now(), ble_present, safety_ok, safety_reasons, effective_pull_only,
+                            dev=dev, sid=sid, w=w, l=l, cur_inst_id=cur_inst_id,
                         )
                         if act in ("needs_attention", "blocked_intent"):
                             needs_attention = True
@@ -2781,16 +3545,18 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                             ds["outcome"] = "pending_push" if ds.get("pending") else "deferred_dirty"
                     elif act == "missing":
                         if ble_present:
-                            log(f"{name}: partially_supported ({dec['reason']}; BLE keys unsupported)")
+                            log(f"{name}: partially_supported ({_missing_guidance(dec['reason'])}; BLE keys unsupported)")
                             if not inspect_only:
                                 ds["outcome"] = "partially_supported"
                                 ds["ble_present"] = True
                         else:
-                            log(f"{name}: {dec['reason']} — leaving unchanged")
+                            log(f"{name}: {_missing_guidance(dec['reason'])} — leaving unchanged")
                             if not inspect_only:
                                 ds["outcome"] = "missing"
                     elif act in ("needs_attention", "blocked_intent"):
-                        remedy = _device_remedy(act, dec["reason"])
+                        remedy = _device_remedy(
+                            act, dec["reason"], dev=dev, sid=sid, ds=ds, w=w, l=l, cur_inst_id=cur_inst_id,
+                        )
                         log(f"{name}: {act} ({dec['reason']}; remedy: {remedy}) — no changes made")
                         needs_attention = True
                         if not inspect_only:

@@ -191,6 +191,7 @@ class Sandbox:
         self.installation_id = "sandbox-win-1"
         self.lock_timeout = 0.05
         self.lock_fn = None
+        self.probe_fn = None
         self.bluez_actions, self.mounts, self.log = [], [], []
         self.clock = 1_700_000_000
         self.windows_hive()
@@ -294,8 +295,8 @@ class Sandbox:
             _registry_tool_running.pop()
 
     def env(self):
-        def probe(*a):
-            raise AssertionError("connection probe is not part of the v2 behaviour")
+        def default_probe(*a):
+            raise AssertionError("connection probe must not run outside explicit --probe")
         kw = dict(
             bt_dir=self.bt_dir, state_dir=self.state_dir,
             run=self.run_registry_tool,
@@ -303,7 +304,7 @@ class Sandbox:
             bluez=FakeBlueZ(self),
             now=lambda: self.clock,
             boot_id=lambda: self.boot_id,
-            probe=probe,
+            probe=self.probe_fn or default_probe,
             log=self.log.append,
             lock=self.lock_fn or (lambda sd: self.tool.exclusive_sync_lock(sd, timeout=self.lock_timeout)),
         )

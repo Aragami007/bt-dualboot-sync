@@ -24,10 +24,13 @@ The current service runs once at Ubuntu startup and again at shutdown. It is **n
 - Ubuntu with systemd, BlueZ, Python 3, and administrator access.
 - Windows on a readable NTFS partition using the same Bluetooth adapter.
 - `chntpw` (provides `reged`) and `ntfs-3g`; installed by the installer.
-- Classic Bluetooth devices. BLE key synchronization is not implemented.
+- Classic Bluetooth devices. BLE key synchronization is not implemented (dual-mode devices with BLE keys report `partially_supported`; BLE-only devices report `unsupported`).
 - Disable Windows Fast Startup and fully shut down Windows for Ubuntu-to-Windows updates. BitLocker-encrypted volumes are not supported by this tool.
 
-Pair each device once in both operating systems. **For this version's first synchronization, pair in Windows last**, then fully shut down Windows and boot Ubuntu. With no saved baseline, conflicting keys default to Windows. This is a fallback policy, not proof that the Windows key is newer.
+Pair each device once in both operating systems (Windows device records are never created automatically). When keys first disagree with no baseline, the engine reports `needs_attention` without writing either OS. Resolve first-time or ambiguous pairings explicitly:
+
+1. **Optional bounded setup probe (`--probe`):** Run `sudo bt-dualboot-sync --probe <DEVICE>` to test whether the stored Ubuntu classic link key authenticates without creating a new pairing. Probes never run from `--status`, `--dry-run`, `--boot`, `--shutdown`, or ordinary sync, and a failed probe (`br-connection-key-missing`, unavailable device, unproven key, or new pairing) leaves the device `needs_attention`—it never infers that Windows has the valid key.
+2. **Explicit per-device resolution (`--choose`):** Preview the planned change with `sudo bt-dualboot-sync --choose <DEVICE> --source windows|ubuntu` (prints redacted key fingerprints and a `--preview-token`), then commit with `--confirm --preview-token <TOKEN>`. At commit time, the engine acquires `sync.lock` and revalidates both records, installation identity, safety gates / BlueZ coordination, and preview fingerprints, refusing with `needs_attention` if anything changed.
 
 ## Installation
 
@@ -50,16 +53,19 @@ sudo systemctl restart bluetooth.service
 ## Commands
 
 ```bash
-sudo bt-dualboot-sync --status       # Show device state and proposed direction
+sudo bt-dualboot-sync --status       # Show device state, safety checks, and remedies
 sudo bt-dualboot-sync --dry-run      # Preview without changing pairing/state files
 sudo bt-dualboot-sync                # Synchronize both directions now
 sudo bt-dualboot-sync --pull-only     # Never update Windows
-sudo bt-dualboot-sync --create        # Also create Windows-only records in Ubuntu
+sudo bt-dualboot-sync --probe [DEV]  # Explicit bounded non-pairing setup probe
+sudo bt-dualboot-sync --choose DEV --source windows|ubuntu  # Preview explicit choice
+sudo bt-dualboot-sync --choose DEV --source windows|ubuntu --confirm --preview-token TOK
+sudo bt-dualboot-sync --create        # Experimental: add Windows-only records to Ubuntu
 sudo bt-dualboot-sync --no-restart    # Suppress Bluetooth restart after Linux changes
 sudo bt-dualboot-sync --device /dev/nvme0n1p3  # Example: select the actual Windows partition
 ```
 
-`--status` and `--dry-run` may temporarily mount Windows read-only. `--pull-only` may still modify Ubuntu. `--create` is experimental: it builds a minimal record with a fixed link-key type and does not create Windows device records.
+`--status`, `--dry-run`, and `--choose` without `--confirm` mount Windows read-only and make no changes. `--pull-only` may still modify Ubuntu. `--create` is explicit and experimental: it only creates Ubuntu records from Windows-only classic keys using assumed metadata (`Type=4, PINLength=0`), is excluded from validated support claims, and never creates Windows device records.
 
 Inspect service activity:
 
@@ -81,9 +87,11 @@ Let W be the Windows key, U the Ubuntu key, and S the saved last synchronized ke
 | W equals U | Record the matching baseline |
 | U equals S, W differs | Copy Windows to Ubuntu |
 | W equals S, U differs | Copy Ubuntu to Windows |
-| No baseline, or both differ from S | Default to Windows to Ubuntu |
-| Device exists only in Ubuntu | Leave it alone; pair once in Windows |
-| Device exists only in Windows | Leave it alone unless `--create` is supplied |
+| No baseline, or both differ without trustworthy history | Report `needs_attention` without writes; resolve via `--probe` and/or `--choose` |
+| Device exists only in Ubuntu | Leave it alone; pair once in Windows (Windows records are never created) |
+| Device exists only in Windows | Leave it alone; pair once in Ubuntu (or experimental `--create` with assumed `Type=4, PINLength=0`) |
+| Device removed in one OS | Treat as missing; never auto-recreate or propagate deletions |
+| BLE keys present | Classic-only sync is `partially_supported` (BLE-only devices are `unsupported`) |
 
 Boot ordering (`--boot`) runs synchronization before Bluetooth starts. Shutdown ordering (`--shutdown`) runs it after Bluetooth stops. Both lifecycle runs default to a ~10-second attempt budget (`--budget-seconds`), use bounded subprocess timeouts, and avoid starting new commits near the deadline (note: no timing bound guarantees completion under sudden power loss or crashes). Manual runs restart active Bluetooth after changing Ubuntu keys unless `--no-restart` is supplied.
 
@@ -103,16 +111,12 @@ Pairing keys and registry backups are sensitive. Do not commit or attach them to
 
 ## Current limitations and known issues
 
-- Missing or conflicting history silently favors Windows and can overwrite a working Ubuntu key. Status currently describes this fallback as Windows being newer.
-- Pairing in Ubuntu is not synchronized immediately. An interrupted shutdown or unwritable Windows partition can leave Windows with an outdated key.
+- Ambiguous or first-time conflicting pairings require explicit user resolution (`--probe` / `--choose`); the tool never guesses Windows or silently re-pairs.
+- Pairing in Ubuntu is not synchronized immediately. An interrupted shutdown or unwritable Windows partition keeps a durable pending export until a later run succeeds.
 - **In-place Windows hive patches are not power-loss atomic, and Windows may boot before Ubuntu recovery runs.** If power is lost mid-write and Windows boots first, Windows may observe an incomplete key; subsequent Ubuntu recovery checks safety gates, identity, structural offsets, untouched-content fingerprint, recorded old/new byte alternatives, and current Ubuntu source authorization, refusing recovery (`needs_attention`, no write) on unknown bytes or intervening Windows changes. Whole-hive backups are never restored automatically.
-- Concurrent runs serialize via `sync.lock`; an event-driven BlueZ pairing listener and systemd lifecycle updates are separate tasks.
-- State corruption is treated as missing history. Registry export errors are not consistently distinguished from empty results.
-- An existing `[LinkKey]` section without `Key=` is not repaired correctly.
-- Backup creation can leave the state directory with broader permissions than intended. Explicit private-directory enforcement is pending.
-- New devices normally require pairing once in each OS. BLE devices, differing device addresses, and automatic connection/audio recovery are unsupported.
-- Automatic discovery selects the first Windows installation found. `--device` selects one for a manual invocation; there is no persistent configuration file yet.
-- Some skipped or failed operations still end with a success-like message. A matching key does not verify a successful Bluetooth connection.
+- Concurrent runs serialize via `sync.lock`; an event-driven BlueZ pairing listener is a separate task.
+- New devices require pairing once in each OS (unless experimental `--create` is explicitly used for Ubuntu). BLE-only devices, BLE keys on dual-mode devices (`partially_supported`), differing device addresses, and automatic connection/audio takeover are unsupported.
+- Key agreement alone does not prove active connection/audio playback; `--probe` only verifies classic link-key authentication when BlueZ and `btmgmt` can confirm a BR/EDR connection without new pairing.
 
 ## Roadmap
 
