@@ -210,6 +210,7 @@ class Sandbox:
         self.lock_timeout = 0.05
         self.lock_fn = None
         self.probe_fn = None
+        self.connection_state_fn = None
         self.bluez_actions, self.mounts, self.log = [], [], []
         self.retry_events, self.scheduled_retries = [], []
         self.retry_cancellations = 0
@@ -328,6 +329,7 @@ class Sandbox:
             now=lambda: self.clock,
             boot_id=lambda: self.boot_id,
             probe=self.probe_fn or default_probe,
+            connection_state=self.connection_state_fn,
             log=self.log.append,
             lock=self.lock_fn or (lambda sd: self.tool.exclusive_sync_lock(sd, timeout=self.lock_timeout)),
             retry_scheduler=self.retry_scheduler,

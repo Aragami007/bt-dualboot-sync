@@ -404,6 +404,29 @@ def probe_connection(adapter, dev, bt_dir=None, run_fn=None, timeout=5.0):
     }
 
 
+def read_connection_state(adapter, dev, run_fn=None, timeout=5.0):
+    """Read-only BlueZ connection state query for diagnostics. Never probes or connects."""
+    exec_run = run_fn or run
+    try:
+        active = exec_run(["systemctl", "is-active", "--quiet", "bluetooth"], timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    if active.returncode != 0:
+        return "disconnected (bluetooth inactive)"
+    try:
+        info_res = exec_run(["bluetoothctl", "info", dev], timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    if info_res.returncode != 0:
+        return "not probed"
+    out = info_res.stdout or ""
+    if re.search(r"^\s*Connected:\s*yes\b", out, re.M | re.I):
+        return "connected"
+    if re.search(r"^\s*Connected:\s*no\b", out, re.M | re.I):
+        return "disconnected"
+    return "not probed"
+
+
 @dataclass
 class Env:
     """Everything the engine touches outside its own logic. run_sync() never reaches the
@@ -418,6 +441,7 @@ class Env:
     lock:    context manager factory lock(state_dir) for exclusive sync locking.
     retry_scheduler: object with schedule(delay_seconds) and cancel() for one-shot retries.
     retry_jitter:    callable returning float in [0.0, 1.0) for retry cap jitter.
+    connection_state: optional read-only callable (adapter, device) -> str for --status.
     """
     bt_dir: str
     state_dir: str
@@ -432,6 +456,7 @@ class Env:
     lock: Callable = None
     retry_scheduler: object = None
     retry_jitter: Callable = None
+    connection_state: Callable = None
 
     @property
     def state_file(self):
@@ -452,7 +477,8 @@ def real_env(bt_dir=None, state_dir=None):
                probe=probe_connection, log=log, discover_volumes=discover_volumes,
                lock=exclusive_sync_lock,
                retry_scheduler=SystemdRetryScheduler(run_fn=run, bt_dir=bt_dir, state_dir=state_dir),
-               retry_jitter=_default_retry_jitter)
+               retry_jitter=_default_retry_jitter,
+               connection_state=lambda adapter, dev: read_connection_state(adapter, dev, run_fn=run))
 
 
 def mac_colon(raw):
@@ -1800,6 +1826,7 @@ def new_v4_state():
         "last_outcome": None,
         "last_successful_sync_at": None,
         "retry": None,
+        "journal_dedupe": {},
     }
 
 
@@ -1839,6 +1866,10 @@ def _is_valid_v4_state(data):
         if rt.get("reason") is not None and not isinstance(rt.get("reason"), str):
             return False
         if not isinstance(rt.get("scheduled"), bool):
+            return False
+    jd = data.get("journal_dedupe")
+    if jd is not None:
+        if not isinstance(jd, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in jd.items()):
             return False
     devs = data.get("devices")
     snaps = data.get("session_snapshot")
@@ -2704,6 +2735,34 @@ def _missing_guidance(reason):
     return reason
 
 
+def _blocked_push_remedy(reason, dev=None):
+    low = (reason or "").lower()
+    if "fast startup" in low or "hiberboot" in low:
+        return "disable Fast Startup in Windows and perform a full shutdown"
+    if "hiberfil" in low or "hibernation" in low:
+        return "disable Windows hibernation (powercfg /h off) and perform a full shutdown"
+    if "not closed cleanly" in low or "dirty" in low:
+        return "boot Windows and perform a full shutdown"
+    if "pull-only" in low:
+        return "run 'sudo bt-dualboot-sync --unset-pull-only' or sync manually without --pull-only"
+    if "read-only" in low or "not writable" in low:
+        return "ensure Windows partition is cleanly shut down and writable"
+    if "controlset" in low:
+        return "boot Windows and perform a full shutdown so Select\\Current is readable"
+    if "installation" in low:
+        return "check Windows partition selection with 'sudo bt-dualboot-sync --status'"
+    if "bluez" in low or "--no-restart" in low:
+        return "run 'sudo bt-dualboot-sync' manually (will stop/restart BlueZ) or reboot"
+    if "deadline" in low:
+        return "will retry automatically or run 'sudo bt-dualboot-sync'"
+    return "run 'sudo bt-dualboot-sync --status' to inspect readiness"
+
+
+def _cause_fingerprint(*parts):
+    payload = "\0".join("" if p is None else str(p) for p in parts)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
 def _format_status_line(act, dec, ds, now, ble_present, safety_ok, safety_reasons, effective_pull_only,
                         dev=None, sid=None, w=None, l=None, cur_inst_id=None):
     pend = ds.get("pending")
@@ -2718,20 +2777,24 @@ def _format_status_line(act, dec, ds, now, ble_present, safety_ok, safety_reason
             age = _format_age(now - pend["created_at"])
             why = pend.get("reason") or ("; ".join(safety_reasons) if not safety_ok else "pull-only")
             ble_note = "; BLE keys unsupported" if ble_present else ""
-            return f"export_pending (age: {age}, reason: {why}{ble_note})"
+            remedy = _blocked_push_remedy(why, dev=dev)
+            return f"export_pending (age: {age}, reason: {why}{ble_note}; remedy: {remedy})"
         if effective_pull_only or not safety_ok:
             why = "pull-only" if effective_pull_only else "; ".join(safety_reasons)
-            return f"export_pending (age: 0s, reason: {why})"
+            remedy = _blocked_push_remedy(why, dev=dev)
+            return f"export_pending (age: 0s, reason: {why}; remedy: {remedy})"
         return "Ubuntu is newer -> will copy to Windows"
     if act == "deferred_dirty":
         if pend and pend.get("direction") == "push":
             age = _format_age(now - pend["created_at"])
-            return f"export_pending (age: {age}, reason: {pend.get('reason') or dec['reason']})"
-        return f"deferred ({dec['reason']})"
+            why = pend.get("reason") or dec["reason"]
+            return f"export_pending (age: {age}, reason: {why}; remedy: {_blocked_push_remedy(why, dev=dev)})"
+        return f"deferred ({dec['reason']}; remedy: {_blocked_push_remedy(dec['reason'], dev=dev)})"
     if act == "pull":
         if pend and pend.get("direction") == "pull":
             age = _format_age(now - pend["created_at"])
-            return f"import_pending (age: {age}, reason: {pend.get('reason') or dec['reason']})"
+            why = pend.get("reason") or dec["reason"]
+            return f"import_pending (age: {age}, reason: {why}; remedy: {_blocked_push_remedy(why, dev=dev)})"
         return "Windows is newer -> will copy to Ubuntu"
     if act in ("needs_attention", "blocked_intent"):
         remedy = _device_remedy(act, dec["reason"], dev=dev, sid=sid, ds=ds, w=w, l=l, cur_inst_id=cur_inst_id)
@@ -3415,7 +3478,7 @@ def _cancel_retry(env, state=None, save=False, always_cancel=False):
 
 def _update_retry_state(env, a, state, cur_boot_id, effective_pull_only,
                         needs_attention=False, settings_err=False, permanent_error=False,
-                        force_reason=None, save=False):
+                        force_reason=None, save=False, quiet_log=False):
     always_cancel = bool(getattr(a, "retry_pending", False) or getattr(a, "pairing_trigger", False))
     if needs_attention or settings_err or permanent_error:
         _cancel_retry(env, state=state, save=save, always_cancel=always_cancel)
@@ -3466,7 +3529,8 @@ def _update_retry_state(env, a, state, cur_boot_id, effective_pull_only,
     state["retry"] = retry_rec
     if save:
         save_state(env, state)
-    env.log(f"scheduled one-shot pending retry in {delay:g}s (attempt {attempt_count}, reason: {reason})")
+    if not quiet_log:
+        env.log(f"scheduled one-shot pending retry in {delay:g}s (attempt {attempt_count}, reason: {reason})")
     return True
 
 
@@ -3609,6 +3673,12 @@ def _run_sync_body(a, env, inspect_only, budget=None):
         budget = AttemptBudget(env.now, None)
     env = _with_budgeted_env(env, budget)
     log = env.log
+    is_background = bool(
+        getattr(a, "boot", False)
+        or getattr(a, "shutdown", False)
+        or getattr(a, "pairing_trigger", False)
+        or getattr(a, "retry_pending", False)
+    )
     if not inspect_only and getattr(a, "install_init", False):
         skip_flag = os.path.join(env.state_dir, UNINSTALL_SKIP_STOP_FLAG)
         if os.path.lexists(skip_flag):
@@ -3629,8 +3699,6 @@ def _run_sync_body(a, env, inspect_only, budget=None):
         return EXIT_COMPLETE
 
     settings, settings_err = load_settings(env)
-    if settings_err:
-        log(f"error: {settings_err}; failing closed (pull-only enforced, Windows writes blocked)")
     persistent_pull_only = bool(settings.get("pull_only"))
     effective_pull_only = bool(a.pull_only or persistent_pull_only or settings_err)
     mount_write = not (
@@ -3641,9 +3709,36 @@ def _run_sync_body(a, env, inspect_only, budget=None):
     )
     state, state_meta = load_state(env)
     if state_meta["kind"] == "symlink":
+        if settings_err:
+            log(f"error: {settings_err}; failing closed (pull-only enforced, Windows writes blocked)")
         log(f"error: {state_meta.get('error', 'symlink state path refused')}")
         log("exit category: error")
         return EXIT_ERROR
+
+    prev_dedupe = dict(state.get("journal_dedupe") or {})
+    next_dedupe = {}
+    bg_emitted = [False]
+
+    def _emit_cause(cause_key, cause_fp, *lines):
+        next_dedupe[cause_key] = cause_fp
+        if not is_background or prev_dedupe.get(cause_key) != cause_fp:
+            for line in lines:
+                if line:
+                    log(line)
+            bg_emitted[0] = True
+
+    def _emit_change(*lines):
+        for line in lines:
+            if line:
+                log(line)
+        bg_emitted[0] = True
+
+    if settings_err:
+        _emit_cause(
+            "global:settings",
+            _cause_fingerprint("settings", settings_err),
+            f"error: {settings_err}; failing closed (pull-only enforced, Windows writes blocked)",
+        )
     if not inspect_only:
         if os.path.lexists(env.state_file):
             _tighten_existing_file_mode(env.state_file)
@@ -3661,7 +3756,7 @@ def _run_sync_body(a, env, inspect_only, budget=None):
             log(f"warning: corrupt state file detected ({state_meta.get('error', 'invalid')})")
         else:
             qpath = quarantine_corrupt_state(env)
-            log(f"corrupt state quarantined to {qpath}")
+            _emit_change(f"corrupt state quarantined to {qpath}")
 
     cur_boot_id = env.boot_id()
     is_boot_run = (state.get("boot_id") != cur_boot_id)
@@ -3674,14 +3769,22 @@ def _run_sync_body(a, env, inspect_only, budget=None):
     lsnaps = _snapshot_linux_records(env, lkeys, linvalid) if not inspect_only else {}
     if not inspect_only and getattr(a, "retry_pending", False):
         if settings_err:
+            state["journal_dedupe"] = next_dedupe
             _cancel_retry(env, state=state, save=True, always_cancel=True)
-            log("exit category: error")
+            if not is_background or bg_emitted[0]:
+                log("exit category: error")
             return EXIT_ERROR
         retry_items, _ = _collect_retryable_pending(state, effective_pull_only)
         has_unpersisted = (not effective_pull_only) and _has_unpersisted_ubuntu_pairing_change(state, lkeys)
         if not retry_items and not has_unpersisted:
+            had_dedupe = bool(state.get("journal_dedupe"))
+            state["journal_dedupe"] = {}
+            had_retry = state.get("retry") is not None
             _cancel_retry(env, state=state, save=True, always_cancel=True)
-            log("no pending retryable work; cancelled any scheduled retry (exit category: complete)")
+            if had_dedupe and not had_retry:
+                save_state(env, state)
+            if not is_background:
+                log("no pending retryable work; cancelled any scheduled retry (exit category: complete)")
             return EXIT_COMPLETE
         if not a.device and isinstance(state.get("retry"), dict) and state["retry"].get("device"):
             a = argparse.Namespace(**vars(a))
@@ -3693,7 +3796,14 @@ def _run_sync_body(a, env, inspect_only, budget=None):
     status_has_ble_partial = False
 
     if budget.exhausted():
-        log("attempt budget exhausted before Windows scan; deferring synchronization")
+        next_dedupe = {k: v for k, v in prev_dedupe.items() if k.startswith("dev:")}
+        _emit_cause(
+            "global:budget_exhausted",
+            _cause_fingerprint("budget_exhausted"),
+            "attempt budget exhausted before Windows scan; deferring synchronization",
+        )
+        if not inspect_only:
+            state["journal_dedupe"] = next_dedupe
         if not inspect_only and is_boot_run:
             _record_unavailable_boot_observation(env, state, state_meta, lkeys, cur_boot_id, "error")
         elif not inspect_only:
@@ -3707,16 +3817,28 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                 settings_err=bool(settings_err),
                 force_reason="attempt budget exhausted before Windows scan",
                 save=True,
+                quiet_log=(is_background and not bg_emitted[0]),
             )
-        log("exit category: error")
+        if not is_background or bg_emitted[0]:
+            log("exit category: error")
         return EXIT_ERROR
 
     sel = select_windows_volume(env, a, state)
     if not sel["ok"]:
-        log(f"Windows selection failed: {sel['error']}")
-        for cand in sel.get("candidates", []):
-            log(f"  candidate: {format_volume_candidate(cand)}  remedy: sudo bt-dualboot-sync --device {cand.get('device')}")
-        log(f"exit category: {sel['exit_category']}")
+        next_dedupe = {k: v for k, v in prev_dedupe.items() if k.startswith("dev:")}
+        sel_lines = [f"Windows selection failed: {sel['error']}"] + [
+            f"  candidate: {format_volume_candidate(cand)}  remedy: sudo bt-dualboot-sync --device {cand.get('device')}"
+            for cand in sel.get("candidates", [])
+        ]
+        _emit_cause(
+            "global:win_select",
+            _cause_fingerprint("win_select", sel["exit_category"], sel["error"]),
+            *sel_lines,
+        )
+        if not is_background or bg_emitted[0]:
+            log(f"exit category: {sel['exit_category']}")
+        if not inspect_only:
+            state["journal_dedupe"] = next_dedupe
         if not inspect_only and is_boot_run:
             _record_unavailable_boot_observation(env, state, state_meta, lkeys, cur_boot_id, sel["exit_category"])
         elif not inspect_only:
@@ -3733,6 +3855,7 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                 permanent_error=perm,
                 force_reason=sel.get("error") or "Windows volume unavailable",
                 save=True,
+                quiet_log=(is_background and not bg_emitted[0]),
             )
         return EXIT_NEEDS_ATTENTION if sel["exit_category"] == "needs_attention" else EXIT_ERROR
 
@@ -3758,7 +3881,11 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                 if meta:
                     state["installation_meta"] = meta
             if installation_changed:
-                log(f"error: Windows installation identity changed (expected {prev_inst_id}, found {cur_inst_id}); refusing synchronization without explicit re-selection")
+                _emit_cause(
+                    "global:inst_changed",
+                    _cause_fingerprint("inst_changed", prev_inst_id, cur_inst_id),
+                    f"error: Windows installation identity changed (expected {prev_inst_id}, found {cur_inst_id}); refusing synchronization without explicit re-selection",
+                )
                 needs_attention = True
 
             pre_hive_sha256 = None
@@ -3783,7 +3910,12 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                 )
 
             if export_err:
-                log(f"error: Windows registry export failed ({export_err})")
+                next_dedupe = {k: v for k, v in prev_dedupe.items() if k.startswith("dev:")}
+                _emit_cause(
+                    "global:win_export",
+                    _cause_fingerprint("win_export", export_err),
+                    f"error: Windows registry export failed ({export_err})",
+                )
                 if not inspect_only:
                     devices = state.setdefault("devices", {})
                     for sid, l in _flat_keys(lkeys).items():
@@ -3797,11 +3929,13 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                     if is_boot_run:
                         _update_session_snapshots(state, True, cur_boot_id, env.now(), lkeys, {}, False, {}, {})
                     state["last_outcome"] = "error"
+                    state["journal_dedupe"] = next_dedupe
                     _cancel_retry(env, state=state, save=False)
                     save_state(env, state)
                 if a.status:
                     log(f"Last successful sync: {_format_timestamp(state.get('last_successful_sync_at'))}")
-                log("exit category: error")
+                if not is_background or bg_emitted[0]:
+                    log("exit category: error")
                 return EXIT_ERROR
 
             if not installation_changed:
@@ -3809,14 +3943,25 @@ def _run_sync_body(a, env, inspect_only, budget=None):
 
             if not inspect_only and isinstance(state.get("write_intent"), dict) and state["write_intent"].get("status") not in (None, "complete"):
                 if budget.near_deadline():
-                    log(f"attempt budget near deadline ({budget.remaining():.2f}s remaining); deferring write_intent recovery")
+                    _emit_cause(
+                        "global:write_intent_deadline",
+                        _cause_fingerprint("wi_deadline"),
+                        f"attempt budget near deadline ({budget.remaining():.2f}s remaining); deferring write_intent recovery",
+                    )
                     needs_attention = True
                 else:
+                    rec_logs = []
+                    rec_env = replace(env, log=rec_logs.append) if is_background else env
                     rec = recover_write_intent(
-                        env, wm, state, cur_boot_id, cur_inst_id, installation_changed,
+                        rec_env, wm, state, cur_boot_id, cur_inst_id, installation_changed,
                         clean_hive, hive_usable, cs, fs_ok, fs_detail, effective_pull_only,
                         pushed=pushed, budget=budget,
                     )
+                    if is_background:
+                        if rec["wrote"] or not rec["active"]:
+                            _emit_change(*rec_logs)
+                        elif rec["needs_attention"]:
+                            _emit_cause("global:write_intent", _cause_fingerprint("wi_refused", *rec_logs), *rec_logs)
                     if rec["needs_attention"]:
                         needs_attention = True
                     if rec["wrote"]:
@@ -3857,6 +4002,7 @@ def _run_sync_body(a, env, inspect_only, budget=None):
             )
             pushes = []
             linux_updates = []
+            in_sync_clean_sids = set()
 
             for adapter in all_adapters:
                 if (adapter not in lkeys and adapter not in linvalid and adapter not in lble
@@ -3903,7 +4049,18 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                             status_has_pending = True
                         if ble_present and not is_ble_only:
                             status_has_ble_partial = True
+                        conn_fn = getattr(env, "connection_state", None)
+                        if callable(conn_fn):
+                            try:
+                                conn_state = str(conn_fn(adapter, dev) or "not probed")
+                            except Exception:
+                                conn_state = "unknown"
+                        else:
+                            conn_state = "not probed"
+                        win_fp = _short_fp(w) if w else ("invalid" if dev in winv else "missing")
+                        ubu_fp = _short_fp(l) if l else ("invalid" if dev in linv else "missing")
                         log(f"{name:<22} {dev}  {status_msg}")
+                        log(f"  connection: {conn_state} (separate from key agreement); keys: windows={win_fp}, ubuntu={ubu_fp}")
                         continue
 
                     if not inspect_only:
@@ -3915,7 +4072,11 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                             ds["pending"] = None
 
                     if is_ble_only:
-                        log(f"{name}: unsupported (BLE-only device; classic BR/EDR key sync only)")
+                        _emit_cause(
+                            f"dev:{sid}",
+                            _cause_fingerprint("unsupported", sid),
+                            f"{name}: unsupported (BLE-only device; classic BR/EDR key sync only)",
+                        )
                         if not inspect_only:
                             ds["outcome"] = "unsupported"
                             ds["ble_present"] = True
@@ -3927,7 +4088,13 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                                 ds["outcome"] = "needs_attention"
                             continue
                         if ble_present:
-                            log(f"{name}: partially_supported (classic key in sync; BLE keys present and unsupported)")
+                            _emit_cause(
+                                f"dev:{sid}:ble",
+                                _cause_fingerprint("partially_supported", sid, key_fingerprint(w)),
+                                f"{name}: partially_supported (classic key in sync; BLE keys present and unsupported)",
+                            )
+                        else:
+                            in_sync_clean_sids.add(sid)
                         if not inspect_only:
                             ds["baseline"] = w
                             ds["last_synced_at"] = env.now()
@@ -3941,16 +4108,21 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                         if not a.dry_run:
                             linux_updates.append((adapter, dev, w, None, sid, dec, ble_present, True))
                     elif act == "pull":
-                        if dec.get("superseded_candidate"):
-                            log(f"{name}: Windows has a newer pairing since prior pending export -> updating Ubuntu (superseded candidate retained)")
-                        else:
-                            log(f"{name}: Windows has the newer pairing -> updating Ubuntu")
+                        if not is_background or a.dry_run:
+                            if dec.get("superseded_candidate"):
+                                log(f"{name}: Windows has a newer pairing since prior pending export -> updating Ubuntu (superseded candidate retained)")
+                            else:
+                                log(f"{name}: Windows has the newer pairing -> updating Ubuntu")
                         if not a.dry_run:
                             linux_updates.append((adapter, dev, w, l, sid, dec, ble_present, False))
                     elif act == "push":
                         if effective_pull_only:
                             why = "persistent pull-only" if persistent_pull_only and not a.pull_only else "--pull-only"
-                            log(f"{name}: Ubuntu has the newer pairing (skipped: {why})")
+                            _emit_cause(
+                                f"dev:{sid}",
+                                _cause_fingerprint("push_pull_only", sid, key_fingerprint(l), key_fingerprint(w), why),
+                                f"{name}: Ubuntu has the newer pairing (skipped: {why}; remedy: {_blocked_push_remedy('pull-only', dev=dev)})",
+                            )
                             if not inspect_only:
                                 ds["pending"] = _make_pending(
                                     "push", l, w, cur_boot_id, env.now(), cur_inst_id,
@@ -3958,10 +4130,15 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                                 )
                                 ds["outcome"] = "pending_push"
                         else:
-                            log(f"{name}: Ubuntu has the newer pairing -> updating Windows")
+                            if not is_background or a.dry_run:
+                                log(f"{name}: Ubuntu has the newer pairing -> updating Windows")
                             pushes.append((adapter, dev, l, w, sid, dec["reason"], ble_present))
                     elif act == "deferred_dirty":
-                        log(f"{name}: Windows registry was not shut down cleanly — not touching it, will retry next run")
+                        _emit_cause(
+                            f"dev:{sid}",
+                            _cause_fingerprint("deferred_dirty", sid, dec["reason"], key_fingerprint(l) if l else ""),
+                            f"{name}: Windows registry was not shut down cleanly — not touching it, will retry next run (remedy: {_blocked_push_remedy('not closed cleanly', dev=dev)})",
+                        )
                         if not inspect_only:
                             if dec.get("plan_push"):
                                 src_k, tgt_k = dec["plan_push"]
@@ -3971,46 +4148,76 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                                 )
                             ds["outcome"] = "pending_push" if ds.get("pending") else "deferred_dirty"
                     elif act == "missing":
-                        if ble_present:
-                            log(f"{name}: partially_supported ({_missing_guidance(dec['reason'])}; BLE keys unsupported)")
-                            if not inspect_only:
+                        msg_m = (
+                            f"{name}: partially_supported ({_missing_guidance(dec['reason'])}; BLE keys unsupported)"
+                            if ble_present
+                            else f"{name}: {_missing_guidance(dec['reason'])} — leaving unchanged"
+                        )
+                        _emit_cause(
+                            f"dev:{sid}",
+                            _cause_fingerprint(
+                                "missing", sid, dec["reason"], bool(ble_present),
+                                key_fingerprint(w) if w else "", key_fingerprint(l) if l else "",
+                            ),
+                            msg_m,
+                        )
+                        if not inspect_only:
+                            if ble_present:
                                 ds["outcome"] = "partially_supported"
                                 ds["ble_present"] = True
-                        else:
-                            log(f"{name}: {_missing_guidance(dec['reason'])} — leaving unchanged")
-                            if not inspect_only:
+                            else:
                                 ds["outcome"] = "missing"
                     elif act in ("needs_attention", "blocked_intent"):
                         remedy = _device_remedy(
                             act, dec["reason"], dev=dev, sid=sid, ds=ds, w=w, l=l, cur_inst_id=cur_inst_id,
                         )
-                        log(f"{name}: {act} ({dec['reason']}; remedy: {remedy}) — no changes made")
+                        _emit_cause(
+                            f"dev:{sid}",
+                            _cause_fingerprint(
+                                "attention", sid, act, dec["reason"],
+                                key_fingerprint(w) if w else "", key_fingerprint(l) if l else "", remedy,
+                            ),
+                            f"{name}: {act} ({dec['reason']}; remedy: {remedy}) — no changes made",
+                        )
                         needs_attention = True
                         if not inspect_only:
                             ds["outcome"] = act
 
             if pushes:
                 if not a.dry_run and budget.near_deadline():
-                    log(f"  attempt budget near deadline ({budget.remaining():.2f}s remaining); deferring Windows export without starting new commits")
-                    for _, _, k, target_w, sid, _reason, _ble in pushes:
+                    rem_s = budget.remaining()
+                    for ad_p, dv_p, k, target_w, sid, _reason, _ble in pushes:
                         ds = devices[sid]
                         ds["pending"] = _make_pending(
                             "push", k, target_w, cur_boot_id, env.now(), cur_inst_id,
                             "deferred near attempt deadline", existing=ds.get("pending"),
                         )
                         ds["outcome"] = "pending_push"
+                        dname = device_name(env, ad_p, dv_p)
+                        _emit_cause(
+                            f"dev:{sid}",
+                            _cause_fingerprint("push_deadline", sid, key_fingerprint(k), key_fingerprint(target_w)),
+                            f"{dname}: export_pending (deferred near attempt deadline ({rem_s:.2f}s remaining); remedy: {_blocked_push_remedy('deadline', dev=dv_p)})",
+                        )
                 elif not a.dry_run and isinstance(state.get("write_intent"), dict) and state["write_intent"].get("status") not in (None, "complete"):
-                    log("  unresolved write_intent blocks starting a new Windows export")
-                    for _, _, k, target_w, sid, reason, _ble in pushes:
+                    for ad_p, dv_p, k, target_w, sid, reason, _ble in pushes:
                         ds = devices[sid]
                         ds["pending"] = _make_pending(
                             "push", k, target_w, cur_boot_id, env.now(), cur_inst_id,
                             "unresolved write_intent blocks new Windows writes", existing=ds.get("pending"),
                         )
                         ds["outcome"] = "pending_push"
+                        dname = device_name(env, ad_p, dv_p)
+                        _emit_cause(
+                            f"dev:{sid}",
+                            _cause_fingerprint("push_blocked_intent", sid, key_fingerprint(k)),
+                            f"{dname}: unresolved write_intent blocks starting a new Windows export (remedy: {_device_remedy('blocked_intent', '')})",
+                        )
                 else:
+                    push_logs = []
+                    push_env = replace(env, log=push_logs.append) if is_background else env
                     ok_push = push_to_windows(
-                        env, wm, cs, pushes,
+                        push_env, wm, cs, pushes,
                         a.dry_run, safety_ok=safety_ok, safety_reasons=safety_reasons,
                         protected_backups=_collect_protected_backups(state),
                         state=None if a.dry_run else state,
@@ -4026,7 +4233,23 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                             isinstance(state.get("write_intent"), dict)
                             and state["write_intent"].get("status") not in (None, "complete")
                         )
-                        for _, _, k, target_w, sid, reason, ble_present in pushes:
+                        if is_background:
+                            if ok_push:
+                                _emit_change(
+                                    *[
+                                        f"{device_name(env, ad_p, dv_p)}: Ubuntu has the newer pairing -> updating Windows"
+                                        for ad_p, dv_p, *_ in pushes
+                                    ],
+                                    *push_logs,
+                                )
+                            else:
+                                if push_logs:
+                                    _emit_cause(
+                                        "global:push_block",
+                                        _cause_fingerprint("push_block", *push_logs),
+                                        *push_logs,
+                                    )
+                        for ad_p, dv_p, k, target_w, sid, reason, ble_present in pushes:
                             ds = devices[sid]
                             if ok_push:
                                 ds["baseline"] = k
@@ -4037,12 +4260,30 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                             elif intent_active:
                                 ds["outcome"] = "blocked_intent"
                                 needs_attention = True
+                                if is_background:
+                                    dname = device_name(env, ad_p, dv_p)
+                                    _emit_cause(
+                                        f"dev:{sid}",
+                                        _cause_fingerprint("push_intent", sid, key_fingerprint(k)),
+                                        f"{dname}: blocked_intent (incomplete write intent blocks writes; remedy: {_device_remedy('blocked_intent', '')})",
+                                    )
                             else:
                                 ds["pending"] = _make_pending(
                                     "push", k, target_w, cur_boot_id, env.now(), cur_inst_id,
                                     block_reason or reason, existing=ds.get("pending"),
                                 )
                                 ds["outcome"] = "pending_push"
+                                if is_background:
+                                    dname = device_name(env, ad_p, dv_p)
+                                    why_b = block_reason or reason
+                                    _emit_cause(
+                                        f"dev:{sid}",
+                                        _cause_fingerprint(
+                                            "push_fail", sid, key_fingerprint(k),
+                                            key_fingerprint(target_w) if target_w else "", why_b,
+                                        ),
+                                        f"{dname}: export_pending (reason: {why_b}; remedy: {_blocked_push_remedy(why_b, dev=dv_p)})",
+                                    )
                         if ok_push:
                             state["write_intent"] = None
                             save_state(env, state)
@@ -4075,9 +4316,10 @@ def _run_sync_body(a, env, inspect_only, budget=None):
             return 0
         if linux_updates:
             if budget.near_deadline():
-                log(f"attempt budget near deadline ({budget.remaining():.2f}s remaining); deferring Ubuntu write without stopping BlueZ")
-                for _adapter, _dev, w, l, sid, _dec, _ble, is_create in linux_updates:
+                rem_s = budget.remaining()
+                for ad_l, dv_l, w, l, sid, _dec, _ble, is_create in linux_updates:
                     ds = devices[sid]
+                    dname = device_name(env, ad_l, dv_l)
                     if not is_create and l is not None:
                         ds["pending"] = _make_pending(
                             "pull", w, l, cur_boot_id, env.now(), cur_inst_id,
@@ -4086,12 +4328,43 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                         ds["outcome"] = "pending_pull"
                     else:
                         ds["outcome"] = "missing"
+                    _emit_cause(
+                        f"dev:{sid}",
+                        _cause_fingerprint("pull_deadline", sid, key_fingerprint(w), key_fingerprint(l) if l else ""),
+                        f"{dname}: attempt budget near deadline ({rem_s:.2f}s remaining); deferring Ubuntu write without stopping BlueZ (remedy: run 'sudo bt-dualboot-sync')",
+                    )
             else:
+                lu_logs = []
+                lu_env = replace(env, log=lu_logs.append) if is_background else env
                 pulled, linux_attention = _apply_linux_updates(
-                    a, env, state, devices, linux_updates, lsnaps, cur_boot_id, cur_inst_id,
+                    a, lu_env, state, devices, linux_updates, lsnaps, cur_boot_id, cur_inst_id,
                     win_trusted, clean_hive, hive_usable, installation_changed, is_boot_run,
                     imported,
                 )
+                if is_background:
+                    if pulled > 0:
+                        _emit_change(
+                            *[
+                                (
+                                    f"{device_name(env, ad_l, dv_l)}: Windows has a newer pairing since prior pending export -> updating Ubuntu (superseded candidate retained)"
+                                    if dec_l.get("superseded_candidate")
+                                    else f"{device_name(env, ad_l, dv_l)}: Windows has the newer pairing -> updating Ubuntu"
+                                )
+                                for ad_l, dv_l, _w, _l, sid_l, dec_l, _ble, _ic in linux_updates
+                                if sid_l in imported
+                            ],
+                            *lu_logs,
+                        )
+                    elif lu_logs:
+                        _emit_cause(
+                            "global:linux_update",
+                            _cause_fingerprint(
+                                "linux_update",
+                                *lu_logs,
+                                *(sorted(f"{ad_l}/{dv_l}:{key_fingerprint(w_l)}" for ad_l, dv_l, w_l, *_ in linux_updates)),
+                            ),
+                            *lu_logs,
+                        )
                 if linux_attention:
                     needs_attention = True
         _update_session_snapshots(state, is_boot_run, cur_boot_id, env.now(),
@@ -4110,17 +4383,35 @@ def _run_sync_body(a, env, inspect_only, budget=None):
             exit_cat = "complete"
             state["last_successful_sync_at"] = env.now()
         state["last_outcome"] = exit_cat
+        if is_background:
+            state["journal_dedupe"] = next_dedupe
+        elif exit_cat == "complete":
+            state["journal_dedupe"] = {}
+        else:
+            jd = dict(state.get("journal_dedupe") or {})
+            for sid_clr in in_sync_clean_sids | set(imported) | set(pushed):
+                jd.pop(f"dev:{sid_clr}", None)
+                jd.pop(f"dev:{sid_clr}:ble", None)
+            state["journal_dedupe"] = jd
         _update_retry_state(
             env, a, state, cur_boot_id, effective_pull_only,
             needs_attention=needs_attention,
             settings_err=bool(settings_err),
             save=False,
+            quiet_log=(is_background and not bg_emitted[0]),
         )
         if os.path.lexists(env.backup_dir) and not os.path.islink(env.backup_dir):
             _prune_linux_backups(env.backup_dir, _collect_protected_backups(state))
         save_state(env, state)
     except subprocess.TimeoutExpired as exc:
-        log(f"error: Windows access timed out ({exc})")
+        next_dedupe = {k: v for k, v in prev_dedupe.items() if k.startswith("dev:")}
+        _emit_cause(
+            "global:win_unavail",
+            _cause_fingerprint("timeout", type(exc).__name__),
+            f"error: Windows access timed out ({exc})",
+        )
+        if not inspect_only:
+            state["journal_dedupe"] = next_dedupe
         if not inspect_only and is_boot_run:
             _record_unavailable_boot_observation(env, state, state_meta, lkeys, cur_boot_id, "error")
         elif not inspect_only:
@@ -4134,12 +4425,26 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                 settings_err=bool(settings_err),
                 force_reason=f"Windows access timed out ({exc})",
                 save=True,
+                quiet_log=(is_background and not bg_emitted[0]),
             )
-        log("exit category: error")
+        if not is_background or bg_emitted[0]:
+            log("exit category: error")
         return EXIT_ERROR
     except SystemExit as exc:
         is_bl = _is_bitlocker_error(str(exc))
         is_trigger_or_retry = bool(getattr(a, "pairing_trigger", False) or getattr(a, "retry_pending", False))
+        next_dedupe = {k: v for k, v in prev_dedupe.items() if k.startswith("dev:")}
+        if is_trigger_or_retry:
+            mode_label = "pairing trigger" if getattr(a, "pairing_trigger", False) else "retry-pending"
+            _emit_cause(
+                "global:win_unavail",
+                _cause_fingerprint("win_unavail", str(exc)),
+                f"error: Windows unavailable during {mode_label} ({exc}); durable pending export recorded",
+            )
+        else:
+            next_dedupe["global:win_unavail"] = _cause_fingerprint("win_unavail", str(exc))
+        if not inspect_only:
+            state["journal_dedupe"] = next_dedupe
         if not inspect_only and is_boot_run:
             _record_unavailable_boot_observation(env, state, state_meta, lkeys, cur_boot_id, "error")
         elif not inspect_only and is_trigger_or_retry:
@@ -4159,18 +4464,22 @@ def _run_sync_body(a, env, inspect_only, budget=None):
                 permanent_error=is_bl,
                 force_reason=str(exc) or "Windows partition unavailable",
                 save=True,
+                quiet_log=(is_background and not bg_emitted[0]),
             )
+        elif is_background and not inspect_only and next_dedupe != prev_dedupe:
+            save_state(env, state)
         if is_trigger_or_retry:
-            mode_label = "pairing trigger" if getattr(a, "pairing_trigger", False) else "retry-pending"
-            log(f"error: Windows unavailable during {mode_label} ({exc}); durable pending export recorded")
-            log("exit category: error")
+            if not is_background or bg_emitted[0]:
+                log("exit category: error")
             return EXIT_ERROR
         raise
 
     if settings_err:
-        log("exit category: error")
+        if not is_background or bg_emitted[0]:
+            log("exit category: error")
         return EXIT_ERROR
-    log(f"sync complete (exit category: {exit_cat})")
+    if not is_background or bg_emitted[0]:
+        log(f"sync complete (exit category: {exit_cat})")
     return EXIT_NEEDS_ATTENTION if needs_attention else EXIT_COMPLETE
 
 
