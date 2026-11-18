@@ -66,13 +66,58 @@ class FakeMount:
 
     def __init__(self, sandbox, device, write):
         self.sb, self.device, self.write = sandbox, device, write
-        self.hive = sandbox.hive
-        self.writable = write and sandbox.volume_writable
-        self.installation_id = sandbox.installation_id
+        vol = None
+        if sandbox.volumes is not None and device is not None:
+            vol = next((v for v in sandbox.volumes if v.get("device") == device), None)
+        self.vol = vol
+        if vol is not None:
+            self.hive = vol.get("hive", sandbox.hive)
+            self.win_root = vol.get("win_root", os.path.dirname(self.hive) if self.hive else sandbox.win_root)
+            vol_writable = vol.get("volume_writable", sandbox.volume_writable)
+            self.writable = write and vol_writable
+            self.write_capable = vol_writable
+            self.uuid = vol.get("uuid")
+            self.partuuid = vol.get("partuuid")
+            if "installation_id" in vol:
+                self.installation_id = vol["installation_id"]
+            elif self.uuid:
+                self.installation_id = f"uuid:{self.uuid}"
+            elif self.partuuid:
+                self.installation_id = f"partuuid:{self.partuuid}"
+            else:
+                self.installation_id = None
+            self.dirty_state = vol.get("dirty_state", sandbox.dirty_state)
+            self.pre_existing_mount = vol.get("pre_existing_mount", sandbox.pre_existing_mount)
+            self.mount_evidence_verified = vol.get("mount_evidence_verified", sandbox.mount_evidence_verified)
+            mopts = vol.get("mount_options", sandbox.mount_options)
+            self.mount_options = list(mopts) if mopts is not None else (["rw"] if self.writable else ["ro"])
+        else:
+            self.hive = sandbox.hive
+            self.win_root = sandbox.win_root
+            self.writable = write and sandbox.volume_writable
+            self.write_capable = sandbox.volume_writable
+            self.uuid = None
+            self.partuuid = None
+            self.installation_id = sandbox.installation_id
+            self.dirty_state = sandbox.dirty_state
+            self.pre_existing_mount = sandbox.pre_existing_mount
+            self.mount_evidence_verified = sandbox.mount_evidence_verified
+            if sandbox.mount_options is not None:
+                self.mount_options = list(sandbox.mount_options)
+            else:
+                self.mount_options = ["rw"] if self.writable else ["ro"]
 
     def __enter__(self):
         if not self.sb.windows_present:
             raise SystemExit("[bt-dualboot-sync] No readable Windows partition found (BitLocker?). Nothing changed.")
+        if self.vol is not None:
+            fstype = (self.vol.get("fstype") or "").lower()
+            if fstype == "bitlocker" or self.vol.get("encrypted"):
+                raise SystemExit(f"[bt-dualboot-sync] Volume {self.device} is BitLocker-encrypted.")
+            if self.vol.get("has_windows") is False:
+                raise SystemExit(f"[bt-dualboot-sync] Volume {self.device} has no Windows registry hive.")
+            if self.vol.get("unreadable"):
+                raise SystemExit(f"[bt-dualboot-sync] Volume {self.device} is unreadable.")
         self.sb.mounts.append((self.device, self.write))
         return self
 
@@ -101,10 +146,16 @@ class Sandbox:
         self.hive = os.path.join(self.tmp, "windows", "SYSTEM")
         os.makedirs(os.path.dirname(self.hive))
         self.windows_present = True
+        self.volumes = None
         self.volume_writable = True
+        self.win_root = os.path.dirname(self.hive)
+        self.dirty_state = "clean"
+        self.mount_options = None
+        self.pre_existing_mount = False
+        self.mount_evidence_verified = True
         self.bluez_running = True
         self.boot_id = "00000000-0000-0000-0000-000000000000"
-        self.installation_id = None
+        self.installation_id = "sandbox-win-1"
         self.bluez_actions, self.mounts, self.log = [], [], []
         self.clock = 1_700_000_000
         self.windows_hive()
@@ -210,7 +261,7 @@ class Sandbox:
     def env(self):
         def probe(*a):
             raise AssertionError("connection probe is not part of the v2 behaviour")
-        return self.tool.Env(
+        kw = dict(
             bt_dir=self.bt_dir, state_dir=self.state_dir,
             run=self.run_registry_tool,
             mount=lambda device, write: FakeMount(self, device, write),
@@ -218,7 +269,11 @@ class Sandbox:
             now=lambda: self.clock,
             boot_id=lambda: self.boot_id,
             probe=probe,
-            log=self.log.append)
+            log=self.log.append,
+        )
+        if self.volumes is not None:
+            kw["discover_volumes"] = lambda: [dict(v) for v in self.volumes]
+        return self.tool.Env(**kw)
 
     def sync(self, *argv):
         return self.tool.main(list(argv), self.env())

@@ -35,9 +35,18 @@ KEEP_HIVE_BACKUPS = 5
 PREFIX = "HKEY_LOCAL_MACHINE\\SYSTEM"
 TAG = "bt-dualboot-sync"
 STATE_VERSION = 4
+EXIT_COMPLETE = 0
+EXIT_PENDING = 0
+EXIT_NEEDS_ATTENTION = 1
+EXIT_BUSY = 2
+EXIT_ERROR = 3
+UNSAFE_MOUNT_OPTS = frozenset({"force", "remove_hiberfile", "norecover"})
 INCOMPLETE_INTENT_STATUSES = frozenset({"in_progress", "incomplete", "writing", "unverified"})
 SID_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}/[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 KEY_RE = re.compile(r"^[0-9A-Fa-f]{32}$")
+BLE_SECTIONS = ("LongTermKey", "IdentityResolvingKey", "SlaveLongTermKey",
+                "PeripheralLongTermKey", "LocalSignatureKey", "RemoteSignatureKey")
+BLE_SECTION_RE = re.compile(r"^\[(?:" + "|".join(BLE_SECTIONS) + r")\]", re.M)
 
 
 def log(msg):
@@ -89,10 +98,15 @@ class Env:
     boot_id: Callable
     probe: Callable
     log: Callable
+    discover_volumes: Callable = None
 
     @property
     def state_file(self):
         return os.path.join(self.state_dir, "state.json")
+
+    @property
+    def settings_file(self):
+        return os.path.join(self.state_dir, "settings.json")
 
     @property
     def backup_dir(self):
@@ -101,7 +115,8 @@ class Env:
 
 def real_env():
     return Env(bt_dir=BT_DIR, state_dir=STATE_DIR, run=run, mount=WindowsMount, bluez=Bluez(),
-               now=time.time, boot_id=boot_id, probe=no_probe, log=log)
+               now=time.time, boot_id=boot_id, probe=no_probe, log=log,
+               discover_volumes=discover_volumes)
 
 
 def mac_colon(raw):
@@ -114,14 +129,80 @@ def mac_plain(mac):
 
 
 # =============================================================== Windows side
-def ntfs_partitions():
-    out = run(["lsblk", "-rnpo", "NAME,FSTYPE,MOUNTPOINT"], check=True).stdout
-    parts = []
-    for line in out.splitlines():
-        f = line.split(" ")
-        if len(f) >= 2 and f[1] == "ntfs":
-            parts.append((f[0], f[2] if len(f) > 2 and f[2] else None))
-    return parts
+def _collect_lsblk_nodes(nodes, out):
+    for node in nodes or []:
+        if not isinstance(node, dict):
+            continue
+        mnt = node.get("mountpoint")
+        if mnt is None and isinstance(node.get("mountpoints"), list):
+            mnt = next((m for m in node["mountpoints"] if m), None)
+        dev = node.get("name")
+        if dev and (node.get("fstype") or node.get("uuid") or node.get("partuuid") or mnt):
+            out.append({
+                "device": dev,
+                "fstype": node.get("fstype"),
+                "uuid": node.get("uuid"),
+                "partuuid": node.get("partuuid"),
+                "mountpoint": mnt,
+            })
+        if node.get("children"):
+            _collect_lsblk_nodes(node["children"], out)
+
+
+def parse_lsblk_json(text):
+    """Parse `lsblk -J -o NAME,FSTYPE,UUID,PARTUUID,MOUNTPOINT` output into volume dicts."""
+    data = json.loads(text)
+    out = []
+    _collect_lsblk_nodes(data.get("blockdevices"), out)
+    return out
+
+
+def discover_volumes(run_fn=None):
+    """Structured block volume discovery via lsblk JSON."""
+    res = (run_fn or run)(["lsblk", "-J", "-p", "-o", "NAME,FSTYPE,UUID,PARTUUID,MOUNTPOINT"])
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or f"lsblk exited {res.returncode}")
+    return parse_lsblk_json(res.stdout)
+
+
+def volume_installation_id(vol):
+    """Stable volume identity derived from UUID or PARTUUID."""
+    if not isinstance(vol, dict):
+        return None
+    if vol.get("installation_id"):
+        return vol["installation_id"]
+    if vol.get("uuid"):
+        return f"uuid:{vol['uuid']}"
+    if vol.get("partuuid"):
+        return f"partuuid:{vol['partuuid']}"
+    return None
+
+
+def volume_metadata(vol, wm=None):
+    """Non-secret volume metadata persisted alongside installation_id."""
+    meta = {}
+    for k in ("device", "uuid", "partuuid", "fstype"):
+        v = (vol.get(k) if isinstance(vol, dict) else None) or (getattr(wm, k, None) if wm else None)
+        if v is not None:
+            meta[k] = v
+    return meta
+
+
+def format_volume_candidate(vol):
+    parts = [vol.get("device") or "<unknown>"]
+    if vol.get("uuid"):
+        parts.append(f"UUID={vol['uuid']}")
+    if vol.get("partuuid"):
+        parts.append(f"PARTUUID={vol['partuuid']}")
+    return " ".join(parts)
+
+
+def ntfs_partitions(run_fn=None):
+    return [
+        (v["device"], v.get("mountpoint"))
+        for v in discover_volumes(run_fn)
+        if (v.get("fstype") or "").lower() == "ntfs" and not v.get("encrypted")
+    ]
 
 
 def find_hive(root):
@@ -139,49 +220,104 @@ def mount_opts(mnt):
     return []
 
 
+def check_ntfs_dirty_state(run_fn, dev):
+    """Run read-only ntfsinfo -m on an unmounted NTFS partition. Returns clean|dirty|unknown."""
+    try:
+        res = run_fn(["ntfsinfo", "-m", dev])
+    except OSError:
+        return "unknown"
+    if res.returncode != 0 or "Volume Flags:" not in res.stdout:
+        return "unknown"
+    if "DIRTY" in res.stdout.upper():
+        return "dirty"
+    m = re.search(r"Volume Flags:\s*0x([0-9a-fA-F]+)", res.stdout)
+    if m and (int(m.group(1), 16) & 0x0001) == 0:
+        return "clean"
+    return "dirty" if m else "unknown"
+
+
 class WindowsMount:
     """Find and mount the Windows partition. Read-only unless write=True."""
 
-    def __init__(self, device=None, write=False):
+    def __init__(self, device=None, write=False, run_fn=None):
         self.device, self.write = device, write
-        self.tmp = self.hive = None
+        self.run_fn = run_fn or run
+        self.tmp = self.hive = self.win_root = None
         self.writable = False
+        self.write_capable = False
+        self.installation_id = self.uuid = self.partuuid = None
+        self.mount_options = []
+        self.dirty_state = "unknown"
+        self.pre_existing_mount = False
+        self.mount_evidence_verified = False
+
+    def _populate_identity(self, dev):
+        try:
+            for v in discover_volumes(self.run_fn):
+                if v.get("device") == dev:
+                    self.uuid = v.get("uuid")
+                    self.partuuid = v.get("partuuid")
+                    self.installation_id = volume_installation_id(v)
+                    return
+        except (RuntimeError, ValueError, OSError):
+            pass
 
     def __enter__(self):
-        cands = ntfs_partitions()
+        cands = ntfs_partitions(self.run_fn)
         if self.device:
             cands = [c for c in cands if c[0] == self.device] or [(self.device, None)]
         for dev, mnt in cands:
             if mnt:  # mounted by the user/desktop already: use as-is, never remount
                 h = find_hive(mnt)
                 if h:
-                    self.hive, self.writable = h, "rw" in mount_opts(mnt)
+                    opts = mount_opts(mnt)
+                    self.hive = h
+                    self.win_root = mnt
+                    self._populate_identity(dev)
+                    self.pre_existing_mount = True
+                    self.mount_options = opts
+                    self.writable = "rw" in opts and "ro" not in opts
+                    self.write_capable = False
+                    # Already-mounted rw is never proof of safety without verifiable clean state.
+                    self.dirty_state = "unknown"
+                    self.mount_evidence_verified = False
                     return self
                 continue
+            dirty_state = check_ntfs_dirty_state(self.run_fn, dev)
             tmp = tempfile.mkdtemp(prefix="btsync-win-")
-            mode = "rw" if self.write else "ro"
+            try_rw = self.write and dirty_state == "clean"
+            mode = "rw" if try_rw else "ro"
             # No 'force': a hibernated / Fast-Startup / dirty volume refuses rw, which is what we want.
-            ok = any(run(["mount", *a, "-o", mode, dev, tmp]).returncode == 0
+            ok = any(self.run_fn(["mount", *a, "-o", mode, dev, tmp]).returncode == 0
                      for a in (["-t", "ntfs3"], ["-t", "ntfs-3g"], []))
-            if not ok and self.write:  # fall back to read-only so pulling still works
+            if not ok and try_rw:  # fall back to read-only so pulling still works
                 mode = "ro"
-                ok = any(run(["mount", *a, "-o", "ro", dev, tmp]).returncode == 0
+                ok = any(self.run_fn(["mount", *a, "-o", "ro", dev, tmp]).returncode == 0
                          for a in (["-t", "ntfs3"], ["-t", "ntfs-3g"], []))
             if not ok:
                 os.rmdir(tmp)
                 continue
             h = find_hive(tmp)
             if h:
-                self.tmp, self.hive = tmp, h
-                self.writable = "rw" in mount_opts(tmp)
+                opts = mount_opts(tmp)
+                unsafe = any(o.lower() in UNSAFE_MOUNT_OPTS for o in opts)
+                self.tmp, self.hive, self.win_root = tmp, h, tmp
+                self._populate_identity(dev)
+                self.mount_options = opts
+                self.dirty_state = dirty_state
+                self.writable = "rw" in opts and "ro" not in opts and not unsafe
+                self.write_capable = dirty_state == "clean" and not unsafe
+                self.mount_evidence_verified = (
+                    dirty_state == "clean" and not unsafe and (not self.write or self.writable)
+                )
                 return self
-            run(["umount", tmp]); os.rmdir(tmp)
+            self.run_fn(["umount", tmp]); os.rmdir(tmp)
         raise SystemExit(f"[{TAG}] No readable Windows partition found (BitLocker?). Nothing changed.")
 
     def __exit__(self, *a):
         if self.tmp:
-            run(["sync"])
-            run(["umount", self.tmp])
+            self.run_fn(["sync"])
+            self.run_fn(["umount", self.tmp])
             try:
                 os.rmdir(self.tmp)
             except OSError:
@@ -189,39 +325,58 @@ class WindowsMount:
 
 
 def reged_export(env, hive, key, out):
+    """Export registry key via reged. Returns (text, ok, error_reason_or_None)."""
     res = env.run(["reged", "-x", hive, PREFIX, key, out])
-    if res.returncode == 0 and os.path.isfile(out) and os.path.getsize(out) > 0:
-        return open(out, encoding="utf-8", errors="replace").read(), True
-    return "", (res.returncode == 0)
+    if res.returncode != 0:
+        return "", False, f"reged exited {res.returncode}"
+    if not os.path.isfile(out) or os.path.getsize(out) == 0:
+        return "", False, "empty registry export"
+    text = open(out, encoding="utf-8", errors="replace").read()
+    lines = [ln.strip() for ln in text.lstrip("\ufeff").splitlines() if ln.strip()]
+    if not lines or not (lines[0].startswith("Windows Registry Editor Version ") or lines[0] == "REGEDIT4"):
+        return "", False, "corrupt registry export header"
+    if any(ln.startswith("[") and not ln.endswith("]") for ln in lines):
+        return "", False, "truncated registry export section"
+    return text, True, None
 
 
 def current_controlset(env, hive, td):
-    text, ok = reged_export(env, hive, "\\Select", os.path.join(td, "sel.reg"))
+    text, ok, err = reged_export(env, hive, "\\Select", os.path.join(td, "sel.reg"))
     if not ok:
-        return None
+        return None, f"Select registry export failed ({err})"
     m = re.search(r'"Current"=dword:([0-9a-fA-F]{8})', text)
-    return f"ControlSet{int(m.group(1), 16):03d}" if m else None
+    if not m:
+        return None, None
+    num = int(m.group(1), 16)
+    return (f"ControlSet{num:03d}" if num >= 1 else None), None
 
 
 def parse_reg(text):
-    """Return ({adapter: {device: KEYHEX}}, {adapter: set(invalid_devices)}) for classic BR/EDR keys."""
+    """Return ({adapter: {device: KEYHEX}}, {adapter: set(invalid)}, {adapter: set(ble_devices)})."""
     text = re.sub(r"\\\r?\n\s*", "", text)
-    result, invalid, adapter = {}, {}, None
+    result, invalid, ble, adapter = {}, {}, {}, None
     sec_re = re.compile(r"^\[.*\\Keys\\([0-9a-fA-F]{12})\]$")
+    ble_sec_re = re.compile(r"^\[.*\\Keys\\([0-9a-fA-F]{12})\\([0-9a-fA-F]{12})(?:\\.*)?\]$")
     hex_re = re.compile(r'^"([0-9a-fA-F]{12})"=hex:([0-9a-fA-F,\s]+)$')
     any_val_re = re.compile(r'^"([0-9a-fA-F]{12})"=(.+)$')
     for line in text.splitlines():
         line = line.strip()
         if line.startswith("["):
             m = sec_re.match(line)
-            adapter = mac_colon(m.group(1)) if m else None  # LE devices are deeper subkeys: skipped
+            if m:
+                adapter = mac_colon(m.group(1))
+            else:
+                adapter = None
+                bm = ble_sec_re.match(line)
+                if bm:
+                    ble.setdefault(mac_colon(bm.group(1)), set()).add(mac_colon(bm.group(2)))
             continue
         if adapter:
             m = hex_re.match(line)
             if m:
                 b = [x for x in re.split(r"[,\s]+", m.group(2)) if x]
                 dev = mac_colon(m.group(1))
-                if len(b) == 16:
+                if len(b) == 16 and all(len(x) == 2 for x in b):
                     result.setdefault(adapter, {})[dev] = "".join(b).upper()
                 else:
                     invalid.setdefault(adapter, set()).add(dev)
@@ -229,7 +384,97 @@ def parse_reg(text):
             m = any_val_re.match(line)
             if m:
                 invalid.setdefault(adapter, set()).add(mac_colon(m.group(1)))
-    return result, invalid
+    return result, invalid, ble
+
+
+def read_hiberboot_enabled(env, hive, td, cs):
+    """Return (disabled_bool, detail_str). Fail-closed if missing or unreadable."""
+    if not cs:
+        return False, "active ControlSet unknown; cannot verify HiberbootEnabled (fail-closed)"
+    text, ok, err = reged_export(env, hive, f"\\{cs}\\Control\\Session Manager\\Power", os.path.join(td, "pwr.reg"))
+    if not ok:
+        return False, f"unable to export Power registry key for HiberbootEnabled ({err}; fail-closed)"
+    m = re.search(r'"HiberbootEnabled"=dword:([0-9a-fA-F]{8})', text)
+    if not m:
+        return False, "HiberbootEnabled missing in Power registry key (fail-closed)"
+    val = int(m.group(1), 16)
+    if val != 0:
+        return False, f"Fast Startup enabled (HiberbootEnabled={val})"
+    return True, "Fast Startup disabled (HiberbootEnabled=0)"
+
+
+def check_hiberfil_absent(wm):
+    """Conservative policy: refuse writes whenever hiberfil.sys exists or root cannot be checked."""
+    win_root = getattr(wm, "win_root", None)
+    if not win_root or not os.path.isdir(win_root):
+        return False, "Windows root inaccessible; cannot verify absence of hiberfil.sys (fail-closed)"
+    try:
+        entries = os.listdir(win_root)
+    except OSError as exc:
+        return False, f"Windows root unreadable ({exc}); cannot verify absence of hiberfil.sys (fail-closed)"
+    for name in entries:
+        if name.lower() == "hiberfil.sys":
+            return False, (
+                "hiberfil.sys present at Windows root (conservative policy blocks writes; "
+                "file not deleted — disable hibernation/Fast Startup in Windows)"
+            )
+    return True, "hiberfil.sys absent"
+
+
+def check_mount_safety(wm, write_requested):
+    """Require verifiable clean volume & non-forced mount evidence; rw mount alone is not sufficient."""
+    opts = getattr(wm, "mount_options", None)
+    dirty_state = getattr(wm, "dirty_state", "unknown")
+    pre_existing = bool(getattr(wm, "pre_existing_mount", False))
+    verified = getattr(wm, "mount_evidence_verified", None)
+    if opts is None:
+        return False, "mount options unknown (fail-closed)"
+    bad = [o for o in opts if o.lower() in UNSAFE_MOUNT_OPTS]
+    if bad:
+        return False, f"unsafe mount option(s) present: {', '.join(bad)}"
+    if dirty_state != "clean":
+        return False, f"volume dirty-state is {dirty_state or 'unknown'} (fail-closed)"
+    if verified is not True:
+        if pre_existing:
+            return False, "already-mounted rw lacks verified clean volume/mount safety evidence"
+        return False, "mount safety evidence unverified (fail-closed)"
+    if write_requested:
+        if not getattr(wm, "writable", False) or "rw" not in opts or "ro" in opts:
+            return False, "Windows partition is not writable (mounted read-only)"
+    elif getattr(wm, "write_capable", True) is False or (pre_existing and "ro" in opts):
+        return False, "Windows partition is read-only / not writable"
+    return True, "clean volume and safe mount verified"
+
+
+def evaluate_windows_safety(wm, cs, clean_hive, hive_usable, cur_inst_id, installation_changed,
+                            fast_startup_ok, fast_startup_detail, write_requested, ambiguous=False):
+    """Evaluate all 6 Windows write-safety checks (fail-closed). Returns (checks_dict, all_ok, reasons)."""
+    if ambiguous:
+        id_ok, id_msg = False, "ambiguous Windows installations"
+    elif installation_changed:
+        id_ok, id_msg = False, "Windows installation identity changed"
+    elif not cur_inst_id:
+        id_ok, id_msg = False, "missing stable Windows volume identity (UUID/PARTUUID)"
+    else:
+        id_ok, id_msg = True, f"persisted installation {cur_inst_id}"
+
+    mnt_ok, mnt_msg = check_mount_safety(wm, write_requested)
+    cs_ok = bool(cs and hive_usable)
+    cs_msg = f"active control set {cs}" if cs else "active ControlSet unreadable (no fallback)"
+    hive_msg = "hive header clean (matching sequence numbers)" if clean_hive else "hive not closed cleanly or invalid header"
+    hiber_ok, hiber_msg = check_hiberfil_absent(wm)
+
+    checks = {
+        "installation_identity": {"status": "pass" if id_ok else "fail", "detail": id_msg},
+        "mount_safety": {"status": "pass" if mnt_ok else "fail", "detail": mnt_msg},
+        "hive_clean": {"status": "pass" if clean_hive else "fail", "detail": hive_msg},
+        "control_set": {"status": "pass" if cs_ok else "fail", "detail": cs_msg},
+        "fast_startup_disabled": {"status": "pass" if fast_startup_ok else "fail", "detail": fast_startup_detail},
+        "hiberfil_absent": {"status": "pass" if hiber_ok else "fail", "detail": hiber_msg},
+    }
+    all_ok = all(c["status"] == "pass" for c in checks.values())
+    reasons = [c["detail"] for c in checks.values() if c["status"] != "pass"]
+    return checks, all_ok, reasons
 
 
 def windows_keys(env, hive):
@@ -238,14 +483,15 @@ def windows_keys(env, hive):
     with tempfile.TemporaryDirectory() as td:
         local = os.path.join(td, "SYSTEM")
         shutil.copyfile(hive, local)
-        cs = current_controlset(env, local, td)
+        cs, cs_err = current_controlset(env, local, td)
         if not cs:
-            return {}, {}, None, False
-        text, ok = reged_export(env, local, f"\\{cs}\\Services\\BTHPORT\\Parameters\\Keys", os.path.join(td, "k.reg"))
+            return {}, {}, {}, None, False, False, "active ControlSet unknown; cannot verify Fast Startup", cs_err
+        fs_ok, fs_detail = read_hiberboot_enabled(env, local, td, cs)
+        text, ok, keys_err = reged_export(env, local, f"\\{cs}\\Services\\BTHPORT\\Parameters\\Keys", os.path.join(td, "k.reg"))
         if not ok:
-            return {}, {}, cs, False
-        keys, invalid = parse_reg(text)
-        return keys, invalid, cs, True
+            return {}, {}, {}, cs, False, fs_ok, fs_detail, f"Bluetooth Keys registry export failed ({keys_err})"
+        keys, invalid, ble = parse_reg(text)
+        return keys, invalid, ble, cs, True, fs_ok, fs_detail, None
 
 
 def hive_is_clean(path):
@@ -258,8 +504,12 @@ def hive_is_clean(path):
     return s1 == s2
 
 
-def push_to_windows(env, wm, cs, updates, dry_run):
+def push_to_windows(env, wm, cs, updates, dry_run, safety_ok=True, safety_reasons=()):
     """updates: list of (adapter, device, key). Returns True on verified success."""
+    if not safety_ok:
+        for reason in safety_reasons:
+            env.log(f"  Windows write blocked by safety policy: {reason}")
+        return False
     if not wm.writable:
         env.log("  Windows partition is not writable (Fast Startup/hibernation on, or mounted read-only) — will retry next run")
         return False
@@ -281,8 +531,8 @@ def push_to_windows(env, wm, cs, updates, dry_run):
             f.write("\n".join(reg) + "\n")
         # -C commit without asking, -N only overwrite existing same-size values (no new allocations)
         r = env.run(["reged", "-I", "-C", "-N", work, PREFIX, rf])
-        text, ok = reged_export(env, work, f"\\{cs}\\Services\\BTHPORT\\Parameters\\Keys", os.path.join(td, "v.reg"))
-        got, _ = parse_reg(text) if ok else ({}, {})
+        text, ok, _ = reged_export(env, work, f"\\{cs}\\Services\\BTHPORT\\Parameters\\Keys", os.path.join(td, "v.reg"))
+        got, _, _ = parse_reg(text) if ok else ({}, {}, {})
         bad = [d for a, d, k in updates if got.get(a, {}).get(d) != k]
         if not ok or bad or not hive_is_clean(work):
             env.log(f"  registry edit did not verify ({', '.join(bad) or 'header'}) — Windows left untouched")
@@ -315,18 +565,24 @@ def linux_info_path(env, adapter, dev):
 
 
 def linux_keys(env):
-    """Return ({adapter: {device: KEYHEX}}, {adapter: set(invalid_devices)})."""
-    keys, invalid = {}, {}
+    """Return ({adapter: {device: KEYHEX}}, {adapter: set(invalid_devices)}, {adapter: set(ble_devices)})."""
+    keys, invalid, ble = {}, {}, {}
     for p in glob.glob(os.path.join(env.bt_dir, "??:??:??:??:??:??", "??:??:??:??:??:??", "info")):
         dev_dir = os.path.dirname(p)
         adapter, dev = os.path.basename(os.path.dirname(dev_dir)), os.path.basename(dev_dir)
-        info = open(p, encoding="utf-8", errors="replace").read()
+        try:
+            info = open(p, encoding="utf-8", errors="replace").read()
+        except OSError:
+            invalid.setdefault(adapter, set()).add(dev)
+            continue
+        if BLE_SECTION_RE.search(info):
+            ble.setdefault(adapter, set()).add(dev)
         k, bad = parse_linux_link_key(info)
         if k:
             keys.setdefault(adapter, {})[dev] = k
         elif bad:
             invalid.setdefault(adapter, set()).add(dev)
-    return keys, invalid
+    return keys, invalid, ble
 
 
 def parse_linux_link_key(info):
@@ -432,6 +688,7 @@ def new_v4_state():
         "devices": {},
         "write_intent": None,
         "last_outcome": None,
+        "last_successful_sync_at": None,
     }
 
 
@@ -445,6 +702,9 @@ def _is_valid_v4_state(data):
     if data.get("installation_id") is not None and not isinstance(data.get("installation_id"), str):
         return False
     if data.get("boot_id") is not None and not isinstance(data.get("boot_id"), str):
+        return False
+    lss = data.get("last_successful_sync_at")
+    if lss is not None and (isinstance(lss, bool) or not isinstance(lss, (int, float))):
         return False
     wi = data.get("write_intent")
     if wi is not None and not isinstance(wi, dict):
@@ -521,24 +781,46 @@ def quarantine_corrupt_state(env):
     return target
 
 
-def save_state(env, state):
-    ensure_private_dir(env.state_dir)
-    fd, tmp = tempfile.mkstemp(prefix="state.json.tmp-", dir=env.state_dir)
+def _write_private_json(state_dir, target_path, prefix, data):
+    ensure_private_dir(state_dir)
+    fd, tmp = tempfile.mkstemp(prefix=prefix, dir=state_dir)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             os.fchmod(f.fileno(), 0o600)
-            json.dump(state, f, indent=2, sort_keys=True)
+            json.dump(data, f, indent=2, sort_keys=True)
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, env.state_file)
-        fsync_dir(env.state_dir)
+        os.replace(tmp, target_path)
+        fsync_dir(state_dir)
     except BaseException:
         try:
             os.unlink(tmp)
         except OSError:
             pass
         raise
+
+
+def save_state(env, state):
+    _write_private_json(env.state_dir, env.state_file, "state.json.tmp-", state)
+
+
+def load_settings(env):
+    """Load private persistent settings; fail-closed to pull_only=True if corrupt."""
+    if not os.path.lexists(env.settings_file):
+        return {"pull_only": False}, None
+    try:
+        with open(env.settings_file, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return {"pull_only": True}, f"corrupt settings file ({exc})"
+    if not isinstance(data, dict) or not isinstance(data.get("pull_only", False), bool):
+        return {"pull_only": True}, "invalid settings schema"
+    return {"pull_only": bool(data.get("pull_only", False))}, None
+
+
+def save_settings(env, settings):
+    _write_private_json(env.state_dir, env.settings_file, "settings.json.tmp-", settings)
 
 
 def _flat_keys(nested):
@@ -712,6 +994,9 @@ def parse_args(argv):
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--pull-only", action="store_true")
+    grp = ap.add_mutually_exclusive_group()
+    grp.add_argument("--set-pull-only", action="store_true", help="Enable persistent pull-only mode")
+    grp.add_argument("--unset-pull-only", action="store_true", help="Disable persistent pull-only mode")
     ap.add_argument("--create", action="store_true")
     ap.add_argument("--no-restart", action="store_true")
     ap.add_argument("--device", help="Windows partition (auto-detected)")
@@ -783,12 +1068,218 @@ def _update_session_snapshots(state, is_boot_run, cur_boot_id, now, lkeys, wkeys
                 snap["windows_key"] = wflat[sid]
 
 
+def _probe_windows_candidate(env, dev):
+    try:
+        with env.mount(dev, write=False) as wm:
+            return bool(getattr(wm, "hive", None))
+    except SystemExit:
+        return False
+
+
+def select_windows_volume(env, a, state):
+    """Select an unambiguous Windows volume using structured discovery.
+
+    Returns dict with keys:
+      ok: bool
+      device: str or None
+      volume: dict or None
+      force_readonly: bool
+      exit_category: str (when ok=False)
+      error: str or None
+      candidates: list[dict]
+    """
+    if env.discover_volumes is None:
+        return {"ok": True, "device": a.device, "volume": None, "force_readonly": False}
+    try:
+        vols = env.discover_volumes() or []
+    except Exception as exc:
+        return {"ok": False, "exit_category": "error",
+                "error": f"Windows volume discovery failed ({exc})", "candidates": []}
+
+    ntfs_vols = [v for v in vols if (v.get("fstype") or "").lower() == "ntfs" and not v.get("encrypted")]
+    enc_vols = [v for v in vols if (v.get("fstype") or "").lower() == "bitlocker" or v.get("encrypted")]
+    by_dev = {v.get("device"): v for v in vols if v.get("device")}
+    prev_inst_id = state.get("installation_id")
+
+    if a.device:
+        v = by_dev.get(a.device)
+        if v is not None:
+            fstype = (v.get("fstype") or "").lower()
+            if fstype == "bitlocker" or v.get("encrypted"):
+                return {"ok": False, "exit_category": "error",
+                        "error": f"Selected volume {a.device} is BitLocker-encrypted; BitLocker unlocking is unsupported.",
+                        "candidates": []}
+            if fstype and fstype != "ntfs":
+                return {"ok": False, "exit_category": "error",
+                        "error": f"Selected volume {a.device} has filesystem {v.get('fstype')}; expected NTFS.",
+                        "candidates": []}
+            cand_id = volume_installation_id(v)
+            changed = prev_inst_id is not None and cand_id is not None and prev_inst_id != cand_id
+            return {"ok": True, "device": a.device, "volume": v, "force_readonly": changed}
+        if vols:
+            return {"ok": False, "exit_category": "error",
+                    "error": f"Selected device {a.device} was not found.", "candidates": []}
+        return {"ok": True, "device": a.device, "volume": None, "force_readonly": False}
+
+    # If a persisted installation_id already uniquely matches one NTFS volume, select it directly.
+    if prev_inst_id is not None:
+        direct = [v for v in ntfs_vols if volume_installation_id(v) == prev_inst_id]
+        if len(direct) == 1 and direct[0].get("has_windows") is not False:
+            return {"ok": True, "device": direct[0]["device"], "volume": direct[0], "force_readonly": False}
+        if len(direct) > 1:
+            return {"ok": False, "exit_category": "needs_attention",
+                    "error": f"Ambiguous Windows volumes share persisted identity {prev_inst_id}.",
+                    "candidates": direct}
+
+    win_cands = []
+    for v in ntfs_vols:
+        hw = v.get("has_windows")
+        if hw is False:
+            continue
+        if hw is True or (len(ntfs_vols) == 1 and not enc_vols):
+            win_cands.append(v)
+        elif _probe_windows_candidate(env, v["device"]):
+            win_cands.append(v)
+
+    if not win_cands:
+        if enc_vols:
+            devs = ", ".join(v.get("device", "<unknown>") for v in enc_vols)
+            return {"ok": False, "exit_category": "error",
+                    "error": f"Windows volume appears BitLocker-encrypted ({devs}); BitLocker unlocking is unsupported.",
+                    "candidates": []}
+        return {"ok": False, "exit_category": "error",
+                "error": "No readable Windows NTFS partition found.", "candidates": []}
+
+    if prev_inst_id is not None:
+        matches = [v for v in win_cands if volume_installation_id(v) == prev_inst_id]
+        if len(matches) == 1:
+            return {"ok": True, "device": matches[0]["device"], "volume": matches[0], "force_readonly": False}
+        if len(matches) > 1:
+            return {"ok": False, "exit_category": "needs_attention",
+                    "error": f"Ambiguous Windows installations match {prev_inst_id}.",
+                    "candidates": matches}
+        if len(win_cands) == 1:
+            return {"ok": True, "device": win_cands[0]["device"], "volume": win_cands[0], "force_readonly": True}
+        return {"ok": False, "exit_category": "needs_attention",
+                "error": f"Persisted Windows installation ({prev_inst_id}) not found and multiple foreign candidates exist.",
+                "candidates": win_cands}
+
+    if len(win_cands) == 1:
+        return {"ok": True, "device": win_cands[0]["device"], "volume": win_cands[0], "force_readonly": False}
+
+    return {"ok": False, "exit_category": "needs_attention",
+            "error": "Multiple Windows installations detected; specify --device <path> to select one.",
+            "candidates": win_cands}
+
+
+def _format_age(seconds):
+    secs = max(0, int(seconds))
+    if secs < 60:
+        return f"{secs}s"
+    mins, rem = divmod(secs, 60)
+    if mins < 60:
+        return f"{secs}s ({mins}m {rem}s)"
+    hrs, mins = divmod(mins, 60)
+    return f"{secs}s ({hrs}h {mins}m)"
+
+
+def _format_timestamp(ts):
+    if ts is None:
+        return "never"
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(ts))
+
+
+def _device_remedy(act, reason):
+    if act == "blocked_intent":
+        return "inspect state and resolve incomplete write intent before retrying"
+    if "installation identity changed" in reason:
+        return "reconnect original Windows partition or inspect with: sudo bt-dualboot-sync --status"
+    if "invalid" in reason:
+        return "remove and re-pair the device in the OS with the invalid record"
+    if "ControlSet" in reason:
+        return "boot Windows and perform a full shutdown so Select\\Current is readable"
+    return "re-pair the device in one OS or run: sudo bt-dualboot-sync --status"
+
+
+def _log_readiness_header(log, cur_inst_id, selected_vol, state, persistent_pull_only, a_pull_only,
+                          safety_checks, safety_ok, effective_pull_only):
+    meta = state.get("installation_meta") or {}
+    dev = (selected_vol or {}).get("device") or meta.get("device") or "auto"
+    inst = cur_inst_id or state.get("installation_id") or "unidentified"
+    persisted = "persisted" if state.get("installation_id") else "unpersisted"
+    log(f"Windows installation: {inst} (device={dev}, {persisted})")
+    if persistent_pull_only:
+        po_str = "enabled (persistent)"
+    elif a_pull_only:
+        po_str = "enabled (--pull-only)"
+    else:
+        po_str = "disabled"
+    log(f"Pull-only mode: {po_str}")
+    for cname, info in safety_checks.items():
+        tag = "PASS" if info["status"] == "pass" else "FAIL"
+        log(f"Safety check [{tag}] {cname}: {info['detail']}")
+    writes_state = "blocked (pull-only)" if effective_pull_only else ("allowed" if safety_ok else "blocked")
+    log(f"Windows writes: {writes_state}")
+
+
+def _format_status_line(act, dec, ds, now, ble_present, safety_ok, safety_reasons, effective_pull_only):
+    pend = ds.get("pending")
+    if ble_present and dec.get("action") == "missing" and not dec.get("w_or_l"):
+        return "unsupported (BLE-only device; classic BR/EDR key sync is unsupported)"
+    if ble_present and act in ("in_sync", "missing"):
+        if act == "in_sync":
+            return "partially_supported (classic key in sync; BLE keys present and unsupported)"
+        return f"partially_supported ({dec['reason']}; BLE keys unsupported)"
+    if act == "push":
+        if pend and pend.get("direction") == "push":
+            age = _format_age(now - pend["created_at"])
+            why = pend.get("reason") or ("; ".join(safety_reasons) if not safety_ok else "pull-only")
+            ble_note = "; BLE keys unsupported" if ble_present else ""
+            return f"export_pending (age: {age}, reason: {why}{ble_note})"
+        if effective_pull_only or not safety_ok:
+            why = "pull-only" if effective_pull_only else "; ".join(safety_reasons)
+            return f"export_pending (age: 0s, reason: {why})"
+        return "Ubuntu is newer -> will copy to Windows"
+    if act == "deferred_dirty":
+        if pend and pend.get("direction") == "push":
+            age = _format_age(now - pend["created_at"])
+            return f"export_pending (age: {age}, reason: {pend.get('reason') or dec['reason']})"
+        return f"deferred ({dec['reason']})"
+    if act == "pull":
+        if pend and pend.get("direction") == "pull":
+            age = _format_age(now - pend["created_at"])
+            return f"import_pending (age: {age}, reason: {pend.get('reason') or dec['reason']})"
+        return "Windows is newer -> will copy to Ubuntu"
+    if act in ("needs_attention", "blocked_intent"):
+        remedy = _device_remedy(act, dec["reason"])
+        return f"{act} (reason: {dec['reason']}; remedy: {remedy})"
+    return {
+        "in_sync": "in sync",
+        "create": "Windows only -> will add to Ubuntu",
+        "missing": dec["reason"],
+    }[act]
+
+
 def run_sync(a, env):
     """The one synchronization engine. Every entry point (boot, shutdown, manual, status)
     calls this with parsed args and an Env; nothing here reads the host except through env."""
     log = env.log
     inspect_only = a.status or a.dry_run
-    mount_write = not (a.status or a.dry_run or a.pull_only)
+    if getattr(a, "set_pull_only", False) or getattr(a, "unset_pull_only", False):
+        if inspect_only:
+            log("error: --set-pull-only / --unset-pull-only cannot be combined with --status or --dry-run")
+            return EXIT_ERROR
+        new_po = bool(a.set_pull_only)
+        save_settings(env, {"pull_only": new_po})
+        log(f"persistent pull-only mode {'enabled' if new_po else 'disabled'}")
+        return EXIT_COMPLETE
+
+    settings, settings_err = load_settings(env)
+    if settings_err:
+        log(f"error: {settings_err}; failing closed (pull-only enforced, Windows writes blocked)")
+    persistent_pull_only = bool(settings.get("pull_only"))
+    effective_pull_only = bool(a.pull_only or persistent_pull_only or settings_err)
+    mount_write = not (inspect_only or effective_pull_only)
     state, state_meta = load_state(env)
     if state_meta["kind"] == "corrupt":
         if inspect_only:
@@ -799,48 +1290,120 @@ def run_sync(a, env):
 
     cur_boot_id = env.boot_id()
     is_boot_run = (state.get("boot_id") != cur_boot_id)
-    lkeys, linvalid = linux_keys(env)
+    lkeys, linvalid, lble = linux_keys(env)
     pulled = 0
     imported, pushed = {}, {}
     needs_attention = False
+    status_has_pending = False
+    status_has_ble_partial = False
+
+    sel = select_windows_volume(env, a, state)
+    if not sel["ok"]:
+        log(f"Windows selection failed: {sel['error']}")
+        for cand in sel.get("candidates", []):
+            log(f"  candidate: {format_volume_candidate(cand)}  remedy: sudo bt-dualboot-sync --device {cand.get('device')}")
+        log(f"exit category: {sel['exit_category']}")
+        if not inspect_only and is_boot_run:
+            _reconcile_v2_candidates(state, state_meta["v2_baselines"], lkeys, {}, False)
+            devices = state.setdefault("devices", {})
+            for sid, l in _flat_keys(lkeys).items():
+                ds = devices.setdefault(sid, {"baseline": None, "pending": None})
+                ds.setdefault("baseline", None)
+                ds.setdefault("pending", None)
+                _record_pre_reconciliation(ds, None, l, False, False, False, False, False, cur_boot_id, env.now())
+            _update_session_snapshots(state, True, cur_boot_id, env.now(), lkeys, {}, False, {}, {})
+            state["last_outcome"] = sel["exit_category"]
+            save_state(env, state)
+        elif not inspect_only:
+            state["last_outcome"] = sel["exit_category"]
+            save_state(env, state)
+        return EXIT_NEEDS_ATTENTION if sel["exit_category"] == "needs_attention" else EXIT_ERROR
+
+    selected_device = sel["device"]
+    selected_vol = sel.get("volume")
+    if sel.get("force_readonly"):
+        mount_write = False
 
     try:
-        wm_ctx = env.mount(a.device, write=mount_write)
+        wm_ctx = env.mount(selected_device, write=mount_write)
         with wm_ctx as wm:
-            cur_inst_id = getattr(wm, "installation_id", None) or getattr(wm, "volume_uuid", None)
+            cur_inst_id = (
+                getattr(wm, "installation_id", None)
+                or getattr(wm, "volume_uuid", None)
+                or volume_installation_id(selected_vol)
+            )
             prev_inst_id = state.get("installation_id")
             installation_changed = (prev_inst_id is not None and cur_inst_id is not None
                                     and prev_inst_id != cur_inst_id)
             if prev_inst_id is None and cur_inst_id is not None and not inspect_only:
                 state["installation_id"] = cur_inst_id
+                meta = volume_metadata(selected_vol, wm)
+                if meta:
+                    state["installation_meta"] = meta
 
             clean_hive = hive_is_clean(wm.hive)
-            wkeys, winvalid, cs, hive_ok = windows_keys(env, wm.hive)
-            hive_usable = bool(cs and hive_ok)
+            wkeys, winvalid, wble, cs, hive_ok, fs_ok, fs_detail, export_err = windows_keys(env, wm.hive)
+            hive_usable = bool(cs and hive_ok and not export_err)
             win_trusted = clean_hive and hive_usable
+            safety_checks, safety_ok, safety_reasons = evaluate_windows_safety(
+                wm, cs, clean_hive, hive_usable, cur_inst_id, installation_changed,
+                fs_ok, fs_detail, write_requested=mount_write,
+            )
+
+            if a.status:
+                _log_readiness_header(
+                    log, cur_inst_id, selected_vol, state, persistent_pull_only, a.pull_only,
+                    safety_checks, safety_ok, effective_pull_only,
+                )
+
+            if export_err:
+                log(f"error: Windows registry export failed ({export_err})")
+                if not inspect_only:
+                    devices = state.setdefault("devices", {})
+                    for sid, l in _flat_keys(lkeys).items():
+                        ad, dv = sid.split("/", 1)
+                        ds = devices.setdefault(sid, {"baseline": None, "pending": None})
+                        ds.setdefault("baseline", None)
+                        ds.setdefault("pending", None)
+                        _record_pre_reconciliation(ds, None, l, False, dv in linvalid.get(ad, set()),
+                                                   clean_hive, False, True, cur_boot_id, env.now())
+                        ds["outcome"] = "error"
+                    if is_boot_run:
+                        _update_session_snapshots(state, True, cur_boot_id, env.now(), lkeys, {}, False, {}, {})
+                    state["last_outcome"] = "error"
+                    save_state(env, state)
+                if a.status:
+                    log(f"Last successful sync: {_format_timestamp(state.get('last_successful_sync_at'))}")
+                log("exit category: error")
+                return EXIT_ERROR
 
             if not installation_changed:
                 _reconcile_v2_candidates(state, state_meta["v2_baselines"], lkeys, wkeys, win_trusted)
 
             devices = state.setdefault("devices", {})
             state_adapters = {sid.split("/", 1)[0] for sid in devices}
-            all_adapters = sorted(set(wkeys) | set(lkeys) | set(linvalid) | set(winvalid) | state_adapters)
+            all_adapters = sorted(
+                set(wkeys) | set(lkeys) | set(linvalid) | set(winvalid) | set(wble) | set(lble) | state_adapters
+            )
             pushes = []
 
             for adapter in all_adapters:
-                if (adapter not in lkeys and adapter not in linvalid and adapter not in state_adapters
+                if (adapter not in lkeys and adapter not in linvalid and adapter not in lble
+                        and adapter not in state_adapters
                         and not os.path.isdir(os.path.join(env.bt_dir, adapter))):
                     continue
                 wd, ld = wkeys.get(adapter, {}), lkeys.get(adapter, {})
                 winv, linv = winvalid.get(adapter, set()), linvalid.get(adapter, set())
+                wble_d, lble_d = wble.get(adapter, set()), lble.get(adapter, set())
                 sdevs = {sid.split("/", 1)[1] for sid in devices if sid.startswith(adapter + "/")}
-                for dev in sorted(set(wd) | set(ld) | winv | linv | sdevs):
+                for dev in sorted(set(wd) | set(ld) | winv | linv | wble_d | lble_d | sdevs):
                     sid = f"{adapter}/{dev}"
                     name = device_name(env, adapter, dev)
                     ds = devices.setdefault(sid, {"baseline": None, "pending": None})
                     ds.setdefault("baseline", None)
                     ds.setdefault("pending", None)
                     w, l = wd.get(dev), ld.get(dev)
+                    ble_present = (dev in wble_d) or (dev in lble_d)
                     snap = state.get("session_snapshot", {}).get(sid)
                     dec = decide_device(
                         sid=sid, w=w, l=l,
@@ -852,18 +1415,22 @@ def run_sync(a, env):
                         top_write_intent=state.get("write_intent"), create=a.create,
                     )
                     act = dec["action"]
+                    is_ble_only = ble_present and w is None and l is None and dev not in winv and dev not in linv
 
                     if a.status:
-                        status_msg = {
-                            "in_sync": "in sync",
-                            "pull": "Windows is newer -> will copy to Ubuntu",
-                            "push": "Ubuntu is newer -> will copy to Windows",
-                            "create": "Windows only -> will add to Ubuntu",
-                            "missing": dec["reason"],
-                            "needs_attention": f"needs attention ({dec['reason']})",
-                            "blocked_intent": f"blocked ({dec['reason']})",
-                            "deferred_dirty": f"deferred ({dec['reason']})",
-                        }[act]
+                        if is_ble_only:
+                            dec["w_or_l"] = False
+                        status_msg = _format_status_line(
+                            act, dec, ds, env.now(), ble_present, safety_ok, safety_reasons, effective_pull_only
+                        )
+                        if act in ("needs_attention", "blocked_intent"):
+                            needs_attention = True
+                        if act == "push" and (ds.get("pending") or effective_pull_only or not safety_ok):
+                            status_has_pending = True
+                        if act == "deferred_dirty":
+                            status_has_pending = True
+                        if ble_present and not is_ble_only:
+                            status_has_ble_partial = True
                         log(f"{name:<22} {dev}  {status_msg}")
                         continue
 
@@ -875,20 +1442,31 @@ def run_sync(a, env):
                         if dec.get("invalidate_pending"):
                             ds["pending"] = None
 
+                    if is_ble_only:
+                        log(f"{name}: unsupported (BLE-only device; classic BR/EDR key sync only)")
+                        if not inspect_only:
+                            ds["outcome"] = "unsupported"
+                            ds["ble_present"] = True
+                        continue
+
                     if act == "in_sync":
+                        if ble_present:
+                            log(f"{name}: partially_supported (classic key in sync; BLE keys present and unsupported)")
                         if not inspect_only:
                             ds["baseline"] = w
                             ds["last_synced_at"] = env.now()
                             if dec.get("clear_pending"):
                                 ds["pending"] = None
-                            ds["outcome"] = "in_sync"
+                            ds["outcome"] = "partially_supported" if ble_present else "in_sync"
+                            if ble_present:
+                                ds["ble_present"] = True
                     elif act == "create":
                         log(f"{name:<22} {dev}  Windows only -> adding to Ubuntu")
                         if not a.dry_run and write_linux_key(env, adapter, dev, w, create=True):
                             ds["baseline"] = w
                             ds["pending"] = None
                             ds["last_synced_at"] = env.now()
-                            ds["outcome"] = "in_sync"
+                            ds["outcome"] = "partially_supported" if ble_present else "in_sync"
                             imported[sid] = w
                             pulled += 1
                     elif act == "pull":
@@ -901,7 +1479,7 @@ def run_sync(a, env):
                                 ds["baseline"] = w
                                 ds["pending"] = None
                                 ds["last_synced_at"] = env.now()
-                                ds["outcome"] = "in_sync"
+                                ds["outcome"] = "partially_supported" if ble_present else "in_sync"
                                 if dec.get("superseded_candidate"):
                                     sup = dec["superseded_candidate"]
                                     ds["superseded_candidate"] = {
@@ -921,8 +1499,9 @@ def run_sync(a, env):
                                 )
                                 ds["outcome"] = "pending_pull"
                     elif act == "push":
-                        if a.pull_only:
-                            log(f"{name}: Ubuntu has the newer pairing (skipped: --pull-only)")
+                        if effective_pull_only:
+                            why = "persistent pull-only" if persistent_pull_only and not a.pull_only else "--pull-only"
+                            log(f"{name}: Ubuntu has the newer pairing (skipped: {why})")
                             if not inspect_only:
                                 ds["pending"] = _make_pending(
                                     "push", l, w, cur_boot_id, env.now(), cur_inst_id,
@@ -931,7 +1510,7 @@ def run_sync(a, env):
                                 ds["outcome"] = "pending_push"
                         else:
                             log(f"{name}: Ubuntu has the newer pairing -> updating Windows")
-                            pushes.append((adapter, dev, l, w, sid, dec["reason"]))
+                            pushes.append((adapter, dev, l, w, sid, dec["reason"], ble_present))
                     elif act == "deferred_dirty":
                         log(f"{name}: Windows registry was not shut down cleanly — not touching it, will retry next run")
                         if not inspect_only:
@@ -943,38 +1522,76 @@ def run_sync(a, env):
                                 )
                             ds["outcome"] = "pending_push" if ds.get("pending") else "deferred_dirty"
                     elif act == "missing":
-                        log(f"{name}: {dec['reason']} — leaving unchanged")
-                        if not inspect_only:
-                            ds["outcome"] = "missing"
+                        if ble_present:
+                            log(f"{name}: partially_supported ({dec['reason']}; BLE keys unsupported)")
+                            if not inspect_only:
+                                ds["outcome"] = "partially_supported"
+                                ds["ble_present"] = True
+                        else:
+                            log(f"{name}: {dec['reason']} — leaving unchanged")
+                            if not inspect_only:
+                                ds["outcome"] = "missing"
                     elif act in ("needs_attention", "blocked_intent"):
-                        log(f"{name}: {act.replace('_', ' ')} ({dec['reason']}) — no changes made")
+                        remedy = _device_remedy(act, dec["reason"])
+                        log(f"{name}: {act} ({dec['reason']}; remedy: {remedy}) — no changes made")
                         needs_attention = True
                         if not inspect_only:
                             ds["outcome"] = act
 
             if pushes:
-                ok_push = push_to_windows(env, wm, cs, [(ad, dv, k) for ad, dv, k, _, _, _ in pushes], a.dry_run)
+                ok_push = push_to_windows(
+                    env, wm, cs, [(ad, dv, k) for ad, dv, k, _, _, _, _ in pushes],
+                    a.dry_run, safety_ok=safety_ok, safety_reasons=safety_reasons,
+                )
                 if not a.dry_run:
-                    for _, _, k, target_w, sid, reason in pushes:
+                    block_reason = "; ".join(safety_reasons) if not safety_ok else None
+                    for _, _, k, target_w, sid, reason, ble_present in pushes:
                         ds = devices[sid]
                         if ok_push:
                             ds["baseline"] = k
                             ds["pending"] = None
                             ds["last_synced_at"] = env.now()
-                            ds["outcome"] = "in_sync"
+                            ds["outcome"] = "partially_supported" if ble_present else "in_sync"
                             pushed[sid] = k
                         else:
                             ds["pending"] = _make_pending(
                                 "push", k, target_w, cur_boot_id, env.now(), cur_inst_id,
-                                reason, existing=ds.get("pending"),
+                                block_reason or reason, existing=ds.get("pending"),
                             )
                             ds["outcome"] = "pending_push"
 
-        if inspect_only:
+        if a.status:
+            log(f"Last successful sync: {_format_timestamp(state.get('last_successful_sync_at'))}")
+            if settings_err:
+                cat = "error"
+            elif needs_attention:
+                cat = "needs_attention"
+            elif status_has_pending:
+                cat = "pending"
+            else:
+                cat = "complete"
+            if status_has_ble_partial:
+                log("Note: classic-only sync is partial for BLE-bearing devices.")
+            log(f"exit category: {cat}")
+            return EXIT_ERROR if settings_err else 0
+        if a.dry_run:
             return 0
         _update_session_snapshots(state, is_boot_run, cur_boot_id, env.now(),
-                                  lkeys, wkeys, win_trusted, imported, pushed)
-        state["last_outcome"] = "needs_attention" if needs_attention else "complete"
+                                  lkeys, wkeys, win_trusted and not installation_changed, imported, pushed)
+        has_pending = any(
+            (ds.get("pending") is not None) or (ds.get("outcome") in ("pending_push", "pending_pull", "deferred_dirty"))
+            for ds in devices.values()
+        )
+        if settings_err:
+            exit_cat = "error"
+        elif needs_attention:
+            exit_cat = "needs_attention"
+        elif has_pending:
+            exit_cat = "pending"
+        else:
+            exit_cat = "complete"
+            state["last_successful_sync_at"] = env.now()
+        state["last_outcome"] = exit_cat
         save_state(env, state)
     except SystemExit:
         if not inspect_only and is_boot_run:
@@ -986,15 +1603,18 @@ def run_sync(a, env):
                 ds.setdefault("pending", None)
                 _record_pre_reconciliation(ds, None, l, False, False, False, False, False, cur_boot_id, env.now())
             _update_session_snapshots(state, True, cur_boot_id, env.now(), lkeys, {}, False, {}, {})
-            state["last_outcome"] = "windows_unavailable"
+            state["last_outcome"] = "error"
             save_state(env, state)
         raise
 
     if pulled and not a.no_restart and env.bluez.is_active():
         log("restarting bluetooth so Ubuntu uses the new keys")
         env.bluez.restart()
-    log("sync complete")
-    return 1 if needs_attention else 0
+    if settings_err:
+        log("exit category: error")
+        return EXIT_ERROR
+    log(f"sync complete (exit category: {exit_cat})")
+    return EXIT_NEEDS_ATTENTION if needs_attention else EXIT_COMPLETE
 
 
 
