@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 DEFAULT_PREFIX = "HKEY_LOCAL_MACHINE\\SYSTEM"
+DEFAULT_CMD_TIMEOUT = 10.0
 REGF_HEADER_SIZE = 4096
 REG_BINARY = 3
 REG_DWORD = 4
@@ -537,14 +538,18 @@ def validate_export_diff(orig_export, after_export, descriptors, prefix=DEFAULT_
         raise PatchError(f"targeted value(s) missing from full export: {sorted(missing)}")
 
 
-def _default_run(cmd):
+def _default_run(cmd, timeout=DEFAULT_CMD_TIMEOUT, **kw):
     return subprocess.run(
-        cmd, check=False, text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        cmd, check=False, text=True, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, **kw
     )
 
 
 def _export_full_hive(run_fn, hive_path, prefix, out_path):
-    res = run_fn(["reged", "-x", hive_path, prefix, "\\", out_path])
+    try:
+        res = run_fn(["reged", "-x", hive_path, prefix, "\\", out_path], timeout=DEFAULT_CMD_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise PatchError(f"reged -x timed out after {exc.timeout}s") from exc
     if res.returncode != 0:
         raise PatchError(f"reged -x failed with code {res.returncode}: {res.stderr.strip()}")
     if not os.path.isfile(out_path):
@@ -590,7 +595,10 @@ def rehearse_patch(hive_path, targets, run_fn=None, prefix=DEFAULT_PREFIX, expec
             f.write(_build_reg_import(descriptors, prefix))
 
         orig_export = _export_full_hive(runner, orig_copy, prefix, orig_reg)
-        imp = runner(["reged", "-I", "-C", "-N", work_copy, prefix, in_reg])
+        try:
+            imp = runner(["reged", "-I", "-C", "-N", work_copy, prefix, in_reg], timeout=DEFAULT_CMD_TIMEOUT)
+        except subprocess.TimeoutExpired as exc:
+            raise PatchError(f"reged -I -C -N timed out after {exc.timeout}s") from exc
         if imp.returncode not in (0, 2) or "operation FAILED" in (imp.stdout or ""):
             raise PatchError(f"reged -I -C -N failed (rc={imp.returncode}): {(imp.stderr or imp.stdout or '').strip()}")
 

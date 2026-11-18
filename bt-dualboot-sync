@@ -1,45 +1,57 @@
 #!/usr/bin/env python3
 """
-bt-dualboot-sync v2 — two-way Bluetooth pairing sync for a Windows + Ubuntu dual boot.
+bt-dualboot-sync — two-way Bluetooth pairing sync for a Windows + Ubuntu dual boot.
 
 The problem: a Bluetooth device remembers ONE pairing key per computer. Windows and
 Ubuntu share the same Bluetooth chip, so pairing in one OS silently breaks the other
 (`br-connection-key-missing`).
 
-What this does: compares the key each OS holds for every device and, using a small
-state file, works out which OS re-paired most recently. That key is copied to the
-other OS:
+What this does: compares the key each OS holds for every device and, using a private
+versioned state file, baseline, and boot observations, works out which OS re-paired most
+recently. That key is copied to the other OS:
   * Windows re-paired -> key copied into /var/lib/bluetooth (Ubuntu)
-  * Ubuntu re-paired  -> key written into the Windows registry (SYSTEM hive)
+  * Ubuntu re-paired  -> key patched in place in the Windows registry (SYSTEM hive)
 
-Safety: every file changed is backed up first; the Windows hive is edited on a copy,
-verified, then put back; it is only written when Windows shut down cleanly (no Fast
-Startup / hibernation, hive not dirty) and only existing values are overwritten
-(reged -N), never new registry structure.
+Safety: every file changed is backed up privately first; the Windows edit is rehearsed on
+a copy with reged -N, checked byte-for-byte, backed up with a durable write_intent, and
+only the targeted key bytes are patched in place when Windows shut down cleanly (no Fast
+Startup / hibernation, hive and volume clean, active ControlSet readable).
 
 Runs automatically at every Ubuntu boot and shutdown (systemd). Manual use, as root:
-  bt-dualboot-sync              two-way sync now
-  bt-dualboot-sync --status     show every device and which side is newer
-  bt-dualboot-sync --dry-run    show what would change, change nothing
-  bt-dualboot-sync --pull-only  only copy Windows -> Ubuntu (never write Windows)
-  bt-dualboot-sync --create     also add devices paired only in Windows to Ubuntu
-  bt-dualboot-sync --no-restart don't restart bluetooth.service after changing keys
+  bt-dualboot-sync                 two-way sync now
+  bt-dualboot-sync --status        show every device, readiness, and sync state
+  bt-dualboot-sync --dry-run       show what would change, change nothing
+  bt-dualboot-sync --pull-only     only copy Windows -> Ubuntu (never write Windows)
+  bt-dualboot-sync --set-pull-only / --unset-pull-only  persist pull-only mode
+  bt-dualboot-sync --create        also add devices paired only in Windows to Ubuntu
+  bt-dualboot-sync --no-restart    don't restart bluetooth.service after changing keys
+  bt-dualboot-sync --device DEV    select a specific Windows NTFS partition
+  bt-dualboot-sync --boot          systemd boot lifecycle run (10s default budget)
+  bt-dualboot-sync --shutdown      systemd shutdown lifecycle run (10s default budget)
+  bt-dualboot-sync --install-init  migrate v2 state, preserve backups/settings, record Windows selection
 """
-import argparse, contextlib, errno, fcntl, glob, hashlib, json, os, re, shutil, stat, struct, subprocess, sys, tempfile, time
-from dataclasses import dataclass
+import argparse, contextlib, errno, fcntl, glob, hashlib, json, math, os, re, shutil, stat, struct, subprocess, sys, tempfile, time
+from dataclasses import dataclass, replace
 from typing import Callable
 
 _SELF_DIR = os.path.dirname(os.path.realpath(__file__))
-if _SELF_DIR not in sys.path:
-    sys.path.insert(0, _SELF_DIR)
+_LIB_DIR = os.path.normpath(os.path.join(_SELF_DIR, "..", "lib", "bt-dualboot-sync"))
+for _p in reversed((_SELF_DIR, _LIB_DIR, "/usr/local/lib/bt-dualboot-sync")):
+    if os.path.isdir(_p) and _p not in sys.path:
+        sys.path.insert(0, _p)
 import win_patch
 
 BT_DIR = "/var/lib/bluetooth"
 STATE_DIR = "/var/lib/bt-dualboot-sync"
+UNINSTALL_SKIP_STOP_FLAG = "uninstall-skip-stop"
 KEEP_HIVE_BACKUPS = 5
 KEEP_LINUX_BACKUPS = 5
 LOCK_WAIT_SECONDS = 2.0
 LOCK_POLL_INTERVAL = 0.05
+DEFAULT_CMD_TIMEOUT = 10.0
+CLEANUP_CMD_TIMEOUT = 5.0
+LIFECYCLE_BUDGET_SECONDS = 10.0
+COMMIT_DEADLINE_RESERVE_SECONDS = 2.0
 PREFIX = "HKEY_LOCAL_MACHINE\\SYSTEM"
 TAG = "bt-dualboot-sync"
 STATE_VERSION = 4
@@ -65,12 +77,55 @@ def log(msg):
     print(f"[{TAG}] {msg}", flush=True)
 
 
-def run(cmd, check=False, input_text=None, **kw):
+def run(cmd, check=False, input_text=None, timeout=DEFAULT_CMD_TIMEOUT, **kw):
     if input_text is None:
         return subprocess.run(cmd, check=check, text=True, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, **kw)
     return subprocess.run(cmd, check=check, text=True, input=input_text,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, **kw)
+
+
+class AttemptBudget:
+    """Bounded per-attempt wall-clock budget using an injectable clock."""
+
+    def __init__(self, now_fn, budget_seconds):
+        self.now_fn = now_fn
+        self.budget_seconds = float(budget_seconds) if budget_seconds is not None else None
+        self.start_time = float(now_fn()) if self.budget_seconds is not None else None
+
+    @property
+    def active(self):
+        return self.budget_seconds is not None
+
+    def remaining(self):
+        if not self.active:
+            return None
+        elapsed = max(0.0, float(self.now_fn()) - self.start_time)
+        return max(0.0, self.budget_seconds - elapsed)
+
+    def commit_reserve(self):
+        if not self.active:
+            return 0.0
+        return min(COMMIT_DEADLINE_RESERVE_SECONDS, self.budget_seconds * 0.5)
+
+    def near_deadline(self):
+        if not self.active:
+            return False
+        return self.remaining() <= self.commit_reserve()
+
+    def exhausted(self):
+        if not self.active:
+            return False
+        return self.remaining() <= 0.0
+
+    def cmd_timeout(self, requested=None, cleanup=False):
+        base = CLEANUP_CMD_TIMEOUT if cleanup else DEFAULT_CMD_TIMEOUT
+        if requested is not None:
+            base = min(base, float(requested))
+        if not self.active or cleanup:
+            return base
+        rem = self.remaining()
+        return min(base, rem) if rem > 0.0 else 0.0
 
 
 class Bluez:
@@ -206,7 +261,10 @@ def parse_lsblk_json(text):
 
 def discover_volumes(run_fn=None):
     """Structured block volume discovery via lsblk JSON."""
-    res = (run_fn or run)(["lsblk", "-J", "-p", "-o", "NAME,FSTYPE,UUID,PARTUUID,MOUNTPOINT"])
+    res = (run_fn or run)(
+        ["lsblk", "-J", "-p", "-o", "NAME,FSTYPE,UUID,PARTUUID,MOUNTPOINT"],
+        timeout=DEFAULT_CMD_TIMEOUT,
+    )
     if res.returncode != 0:
         raise RuntimeError(res.stderr.strip() or f"lsblk exited {res.returncode}")
     return parse_lsblk_json(res.stdout)
@@ -270,8 +328,8 @@ def mount_opts(mnt):
 def check_ntfs_dirty_state(run_fn, dev):
     """Run read-only ntfsinfo -m on an unmounted NTFS partition. Returns clean|dirty|unknown."""
     try:
-        res = run_fn(["ntfsinfo", "-m", dev])
-    except OSError:
+        res = run_fn(["ntfsinfo", "-m", dev], timeout=DEFAULT_CMD_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
         return "unknown"
     if res.returncode != 0 or "Volume Flags:" not in res.stdout:
         return "unknown"
@@ -335,14 +393,23 @@ class WindowsMount:
             try_rw = self.write and dirty_state == "clean"
             mode = "rw" if try_rw else "ro"
             # No 'force': a hibernated / Fast-Startup / dirty volume refuses rw, which is what we want.
-            ok = any(self.run_fn(["mount", *a, "-o", mode, dev, tmp]).returncode == 0
-                     for a in (["-t", "ntfs3"], ["-t", "ntfs-3g"], []))
+            try:
+                ok = any(self.run_fn(["mount", *a, "-o", mode, dev, tmp], timeout=DEFAULT_CMD_TIMEOUT).returncode == 0
+                         for a in (["-t", "ntfs3"], ["-t", "ntfs-3g"], []))
+            except (OSError, subprocess.TimeoutExpired):
+                ok = False
             if not ok and try_rw:  # fall back to read-only so pulling still works
                 mode = "ro"
-                ok = any(self.run_fn(["mount", *a, "-o", "ro", dev, tmp]).returncode == 0
-                         for a in (["-t", "ntfs3"], ["-t", "ntfs-3g"], []))
+                try:
+                    ok = any(self.run_fn(["mount", *a, "-o", "ro", dev, tmp], timeout=DEFAULT_CMD_TIMEOUT).returncode == 0
+                             for a in (["-t", "ntfs3"], ["-t", "ntfs-3g"], []))
+                except (OSError, subprocess.TimeoutExpired):
+                    ok = False
             if not ok:
-                os.rmdir(tmp)
+                try:
+                    os.rmdir(tmp)
+                except OSError:
+                    pass
                 continue
             h = find_hive(tmp)
             if h:
@@ -358,13 +425,23 @@ class WindowsMount:
                     dirty_state == "clean" and not unsafe and (not self.write or self.writable)
                 )
                 return self
-            self.run_fn(["umount", tmp]); os.rmdir(tmp)
+            try:
+                self.run_fn(["umount", tmp], timeout=CLEANUP_CMD_TIMEOUT)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            try:
+                os.rmdir(tmp)
+            except OSError:
+                pass
         raise SystemExit(f"[{TAG}] No readable Windows partition found (BitLocker?). Nothing changed.")
 
     def __exit__(self, *a):
         if self.tmp:
-            self.run_fn(["sync"])
-            self.run_fn(["umount", self.tmp])
+            for cleanup_cmd in (["sync"], ["umount", self.tmp]):
+                try:
+                    self.run_fn(cleanup_cmd, timeout=CLEANUP_CMD_TIMEOUT)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
             try:
                 os.rmdir(self.tmp)
             except OSError:
@@ -373,7 +450,10 @@ class WindowsMount:
 
 def reged_export(env, hive, key, out):
     """Export registry key via reged. Returns (text, ok, error_reason_or_None)."""
-    res = env.run(["reged", "-x", hive, PREFIX, key, out])
+    try:
+        res = env.run(["reged", "-x", hive, PREFIX, key, out], timeout=DEFAULT_CMD_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return "", False, f"reged failed ({exc})"
     if res.returncode != 0:
         return "", False, f"reged exited {res.returncode}"
     if not os.path.isfile(out) or os.path.getsize(out) == 0:
@@ -642,7 +722,7 @@ def _revalidate_pre_write_policy(wm, cur_inst_id, state):
 
 def push_to_windows(env, wm, cs, updates, dry_run, safety_ok=True, safety_reasons=(),
                     protected_backups=(), state=None, cur_boot_id=None, cur_inst_id=None,
-                    lsnaps=None, expected_hive_sha256=None):
+                    lsnaps=None, expected_hive_sha256=None, budget=None):
     """Rehearse, back up, persist intent, patch in place, and verify Windows key exports.
 
     `updates` accepts either 3-tuples (adapter, device, key) or full 7-tuples
@@ -714,6 +794,10 @@ def push_to_windows(env, wm, cs, updates, dry_run, safety_ok=True, safety_reason
         env.log("  aborting Windows export: live hive bytes changed after rehearsal — will re-plan")
         return False
 
+    if budget is not None and budget.near_deadline():
+        env.log(f"  attempt budget near deadline ({budget.remaining():.2f}s remaining); deferring Windows export before backup or patch")
+        return False
+
     bk_path = _create_verified_hive_backup(env, live_bytes)
     _prune_hive_backups(env.backup_dir, set(protected_backups) | {bk_path})
 
@@ -755,7 +839,7 @@ def push_to_windows(env, wm, cs, updates, dry_run, safety_ok=True, safety_reason
     try:
         _reject_symlink(wm.hive, "Windows hive")
         win_patch.apply_in_place_patch(wm.hive, rehearsal)
-        env.run(["sync"])
+        env.run(["sync"], timeout=CLEANUP_CMD_TIMEOUT)
         if state is not None and isinstance(state.get("write_intent"), dict):
             state["write_intent"]["status"] = "written_unverified"
             save_state(env, state)
@@ -763,7 +847,7 @@ def push_to_windows(env, wm, cs, updates, dry_run, safety_ok=True, safety_reason
             env, wm.hive, rehearsal.control_set, target_entries,
             expected_untouched_sha256=rehearsal.untouched_sha256,
         )
-    except (win_patch.PatchError, OSError) as exc:
+    except (win_patch.PatchError, OSError, subprocess.TimeoutExpired) as exc:
         env.log(f"  Windows in-place patch or verification failed ({exc}); write_intent retained for recovery")
         return False
 
@@ -825,7 +909,7 @@ def _validate_write_intent_schema(intent):
 
 def recover_write_intent(env, wm, state, cur_boot_id, cur_inst_id, installation_changed,
                          clean_hive, hive_usable, cs, fs_ok, fs_detail, effective_pull_only,
-                         pushed=None):
+                         pushed=None, budget=None):
     """Conservatively recover or refuse an incomplete write_intent.
 
     Never automatically restores a whole-hive backup.
@@ -978,15 +1062,18 @@ def recover_write_intent(env, wm, state, cur_boot_id, cur_inst_id, installation_
         changed_byte_count=changed_count,
         hive_size=len(live_bytes),
     )
+    if budget is not None and budget.near_deadline():
+        log(f"attempt budget near deadline ({budget.remaining():.2f}s remaining); deferring write_intent recovery")
+        return {"active": True, "wrote": False, "needs_attention": True}
     try:
         _reject_symlink(wm.hive, "Windows hive")
         win_patch.apply_in_place_patch(wm.hive, recovery_res)
-        env.run(["sync"])
+        env.run(["sync"], timeout=CLEANUP_CMD_TIMEOUT)
         _verify_live_hive_readback(
             env, wm.hive, intent["control_set"], intent["targets"],
             expected_untouched_sha256=intent["untouched_sha256"],
         )
-    except (win_patch.PatchError, OSError) as exc:
+    except (win_patch.PatchError, OSError, subprocess.TimeoutExpired) as exc:
         log(f"write_intent mixed-byte recovery failed ({exc}); requires attention")
         return {"active": True, "wrote": False, "needs_attention": True}
 
@@ -1788,6 +1875,13 @@ def parse_args(argv):
     grp = ap.add_mutually_exclusive_group()
     grp.add_argument("--set-pull-only", action="store_true", help="Enable persistent pull-only mode")
     grp.add_argument("--unset-pull-only", action="store_true", help="Disable persistent pull-only mode")
+    lc = ap.add_mutually_exclusive_group()
+    lc.add_argument("--boot", action="store_true", help="Boot lifecycle run (before BlueZ; 10s default budget)")
+    lc.add_argument("--shutdown", action="store_true", help="Shutdown lifecycle run (after BlueZ; 10s default budget)")
+    ap.add_argument("--budget-seconds", type=float, default=None,
+                    help="Attempt time budget in seconds (defaults to 10.0 for --boot/--shutdown)")
+    ap.add_argument("--install-init", action="store_true",
+                    help="Initialize/upgrade state, clear uninstall skip-stop flag, and record Windows selection")
     ap.add_argument("--create", action="store_true")
     ap.add_argument("--no-restart", action="store_true")
     ap.add_argument("--device", help="Windows partition (auto-detected)")
@@ -1931,7 +2025,13 @@ def _apply_linux_updates(a, env, state, devices, linux_updates, lsnaps, cur_boot
     pulled = 0
     needs_attention = False
 
-    if a.no_restart and env.bluez.is_active():
+    effective_no_restart = bool(
+        getattr(a, "no_restart", False)
+        or getattr(a, "boot", False)
+        or getattr(a, "shutdown", False)
+        or getattr(a, "install_init", False)
+    )
+    if effective_no_restart and env.bluez.is_active():
         for adapter, dev, w, l, sid, dec, ble_present, is_create in linux_updates:
             ds = devices[sid]
             name = device_name(env, adapter, dev)
@@ -2284,6 +2384,41 @@ def _format_status_line(act, dec, ds, now, ble_present, safety_ok, safety_reason
     }[act]
 
 
+def _resolve_attempt_budget(a, env):
+    raw_budget = getattr(a, "budget_seconds", None)
+    if raw_budget is not None:
+        try:
+            budget_seconds = float(raw_budget)
+        except (TypeError, ValueError):
+            env.log(f"error: invalid --budget-seconds value: {raw_budget!r}")
+            return None, False
+        if not math.isfinite(budget_seconds) or budget_seconds <= 0.0:
+            env.log(f"error: --budget-seconds must be finite and > 0 (got {raw_budget!r})")
+            return None, False
+        return AttemptBudget(env.now, budget_seconds), True
+    if getattr(a, "boot", False) or getattr(a, "shutdown", False):
+        return AttemptBudget(env.now, LIFECYCLE_BUDGET_SECONDS), True
+    return AttemptBudget(env.now, None), True
+
+
+def _with_budgeted_env(env, budget):
+    orig_run = env.run
+
+    def budgeted_run(cmd, **kw):
+        is_cleanup = bool(cmd) and cmd[0] in ("umount", "sync")
+        if not is_cleanup and budget.exhausted():
+            raise subprocess.TimeoutExpired(cmd, 0.0)
+        kw["timeout"] = budget.cmd_timeout(kw.get("timeout"), cleanup=is_cleanup)
+        return orig_run(cmd, **kw)
+
+    updates = {"run": budgeted_run}
+    if env.mount is WindowsMount:
+        updates["mount"] = lambda device, write=False: WindowsMount(device, write=write, run_fn=budgeted_run)
+    if env.discover_volumes is discover_volumes:
+        updates["discover_volumes"] = lambda: discover_volumes(budgeted_run)
+    return replace(env, **updates)
+
+
 def run_sync(a, env):
     """The one synchronization engine. Every entry point (boot, shutdown, manual, status)
     calls this with parsed args and an Env; nothing here reads the host except through env."""
@@ -2293,12 +2428,24 @@ def run_sync(a, env):
         if inspect_only:
             log("error: --set-pull-only / --unset-pull-only cannot be combined with --status or --dry-run")
             return EXIT_ERROR
+    if getattr(a, "install_init", False) and inspect_only:
+        log("error: --install-init cannot be combined with --status or --dry-run")
+        return EXIT_ERROR
+    if getattr(a, "shutdown", False):
+        skip_flag = os.path.join(env.state_dir, UNINSTALL_SKIP_STOP_FLAG)
+        if os.path.lexists(skip_flag):
+            log("uninstall skip-stop flag present; skipping shutdown sync")
+            return EXIT_COMPLETE
+    budget, ok_budget = _resolve_attempt_budget(a, env)
+    if not ok_budget:
+        log("exit category: error")
+        return EXIT_ERROR
     if inspect_only:
-        return _run_sync_body(a, env, inspect_only=True)
+        return _run_sync_body(a, env, inspect_only=True, budget=budget)
     lock_fn = getattr(env, "lock", None) or exclusive_sync_lock
     try:
         with lock_fn(env.state_dir):
-            return _run_sync_body(a, env, inspect_only=False)
+            return _run_sync_body(a, env, inspect_only=False, budget=budget)
     except SyncLockBusy as exc:
         log(f"busy: {exc}")
         log("exit category: busy")
@@ -2309,8 +2456,20 @@ def run_sync(a, env):
         return EXIT_ERROR
 
 
-def _run_sync_body(a, env, inspect_only):
+def _run_sync_body(a, env, inspect_only, budget=None):
+    if budget is None:
+        budget = AttemptBudget(env.now, None)
+    env = _with_budgeted_env(env, budget)
     log = env.log
+    if not inspect_only and getattr(a, "install_init", False):
+        skip_flag = os.path.join(env.state_dir, UNINSTALL_SKIP_STOP_FLAG)
+        if os.path.lexists(skip_flag):
+            try:
+                os.unlink(skip_flag)
+            except OSError as exc:
+                log(f"error: unable to clear uninstall skip-stop flag ({exc})")
+                log("exit category: error")
+                return EXIT_ERROR
     if getattr(a, "set_pull_only", False) or getattr(a, "unset_pull_only", False):
         new_po = bool(a.set_pull_only)
         save_settings(env, {"pull_only": new_po})
@@ -2333,6 +2492,13 @@ def _run_sync_body(a, env, inspect_only):
             _tighten_existing_file_mode(env.state_file)
         if os.path.lexists(env.settings_file):
             _tighten_existing_file_mode(env.settings_file)
+        if getattr(a, "install_init", False) and os.path.lexists(env.backup_dir) and not os.path.islink(env.backup_dir):
+            try:
+                _enforce_private_backup_tree(env.backup_dir)
+            except OSError as exc:
+                log(f"error: unsafe backup directory permissions ({exc})")
+                log("exit category: error")
+                return EXIT_ERROR
     if state_meta["kind"] == "corrupt":
         if inspect_only:
             log(f"warning: corrupt state file detected ({state_meta.get('error', 'invalid')})")
@@ -2354,6 +2520,22 @@ def _run_sync_body(a, env, inspect_only):
     needs_attention = False
     status_has_pending = False
     status_has_ble_partial = False
+
+    if budget.exhausted():
+        log("attempt budget exhausted before Windows scan; deferring synchronization")
+        if not inspect_only and is_boot_run:
+            _reconcile_v2_candidates(state, state_meta["v2_baselines"], lkeys, {}, False)
+            devices = state.setdefault("devices", {})
+            for sid, l in _flat_keys(lkeys).items():
+                ds = devices.setdefault(sid, {"baseline": None, "pending": None})
+                ds.setdefault("baseline", None)
+                ds.setdefault("pending", None)
+                _record_pre_reconciliation(ds, None, l, False, False, False, False, False, cur_boot_id, env.now())
+            _update_session_snapshots(state, True, cur_boot_id, env.now(), lkeys, {}, False, {}, {})
+            state["last_outcome"] = "error"
+            save_state(env, state)
+        log("exit category: error")
+        return EXIT_ERROR
 
     sel = select_windows_volume(env, a, state)
     if not sel["ok"]:
@@ -2448,27 +2630,31 @@ def _run_sync_body(a, env, inspect_only):
                 _reconcile_v2_candidates(state, state_meta["v2_baselines"], lkeys, wkeys, win_trusted)
 
             if not inspect_only and isinstance(state.get("write_intent"), dict) and state["write_intent"].get("status") not in (None, "complete"):
-                rec = recover_write_intent(
-                    env, wm, state, cur_boot_id, cur_inst_id, installation_changed,
-                    clean_hive, hive_usable, cs, fs_ok, fs_detail, effective_pull_only,
-                    pushed=pushed,
-                )
-                if rec["needs_attention"]:
+                if budget.near_deadline():
+                    log(f"attempt budget near deadline ({budget.remaining():.2f}s remaining); deferring write_intent recovery")
                     needs_attention = True
-                if rec["wrote"]:
-                    if os.path.isfile(wm.hive) and not os.path.islink(wm.hive):
-                        try:
-                            pre_hive_sha256 = hashlib.sha256(_read_bytes_nofollow(wm.hive)).hexdigest()
-                        except OSError:
-                            pre_hive_sha256 = None
-                    clean_hive = hive_is_clean(wm.hive)
-                    wkeys, winvalid, wble, cs, hive_ok, fs_ok, fs_detail, export_err = windows_keys(env, wm.hive)
-                    hive_usable = bool(cs and hive_ok and not export_err)
-                    win_trusted = clean_hive and hive_usable
-                    safety_checks, safety_ok, safety_reasons = evaluate_windows_safety(
-                        wm, cs, clean_hive, hive_usable, cur_inst_id, installation_changed,
-                        fs_ok, fs_detail, write_requested=mount_write,
+                else:
+                    rec = recover_write_intent(
+                        env, wm, state, cur_boot_id, cur_inst_id, installation_changed,
+                        clean_hive, hive_usable, cs, fs_ok, fs_detail, effective_pull_only,
+                        pushed=pushed, budget=budget,
                     )
+                    if rec["needs_attention"]:
+                        needs_attention = True
+                    if rec["wrote"]:
+                        if os.path.isfile(wm.hive) and not os.path.islink(wm.hive):
+                            try:
+                                pre_hive_sha256 = hashlib.sha256(_read_bytes_nofollow(wm.hive)).hexdigest()
+                            except OSError:
+                                pre_hive_sha256 = None
+                        clean_hive = hive_is_clean(wm.hive)
+                        wkeys, winvalid, wble, cs, hive_ok, fs_ok, fs_detail, export_err = windows_keys(env, wm.hive)
+                        hive_usable = bool(cs and hive_ok and not export_err)
+                        win_trusted = clean_hive and hive_usable
+                        safety_checks, safety_ok, safety_reasons = evaluate_windows_safety(
+                            wm, cs, clean_hive, hive_usable, cur_inst_id, installation_changed,
+                            fs_ok, fs_detail, write_requested=mount_write,
+                        )
 
             devices = state.setdefault("devices", {})
             state_adapters = {sid.split("/", 1)[0] for sid in devices}
@@ -2607,7 +2793,16 @@ def _run_sync_body(a, env, inspect_only):
                             ds["outcome"] = act
 
             if pushes:
-                if not a.dry_run and isinstance(state.get("write_intent"), dict) and state["write_intent"].get("status") not in (None, "complete"):
+                if not a.dry_run and budget.near_deadline():
+                    log(f"  attempt budget near deadline ({budget.remaining():.2f}s remaining); deferring Windows export without starting new commits")
+                    for _, _, k, target_w, sid, _reason, _ble in pushes:
+                        ds = devices[sid]
+                        ds["pending"] = _make_pending(
+                            "push", k, target_w, cur_boot_id, env.now(), cur_inst_id,
+                            "deferred near attempt deadline", existing=ds.get("pending"),
+                        )
+                        ds["outcome"] = "pending_push"
+                elif not a.dry_run and isinstance(state.get("write_intent"), dict) and state["write_intent"].get("status") not in (None, "complete"):
                     log("  unresolved write_intent blocks starting a new Windows export")
                     for _, _, k, target_w, sid, reason, _ble in pushes:
                         ds = devices[sid]
@@ -2626,6 +2821,7 @@ def _run_sync_body(a, env, inspect_only):
                         cur_inst_id=cur_inst_id,
                         lsnaps=lsnaps,
                         expected_hive_sha256=pre_hive_sha256,
+                        budget=budget,
                     )
                     if not a.dry_run:
                         block_reason = "; ".join(safety_reasons) if not safety_ok else None
@@ -2674,13 +2870,26 @@ def _run_sync_body(a, env, inspect_only):
                 return EXIT_ERROR
             return 0
         if linux_updates:
-            pulled, linux_attention = _apply_linux_updates(
-                a, env, state, devices, linux_updates, lsnaps, cur_boot_id, cur_inst_id,
-                win_trusted, clean_hive, hive_usable, installation_changed, is_boot_run,
-                imported,
-            )
-            if linux_attention:
-                needs_attention = True
+            if budget.near_deadline():
+                log(f"attempt budget near deadline ({budget.remaining():.2f}s remaining); deferring Ubuntu write without stopping BlueZ")
+                for _adapter, _dev, w, l, sid, _dec, _ble, is_create in linux_updates:
+                    ds = devices[sid]
+                    if not is_create and l is not None:
+                        ds["pending"] = _make_pending(
+                            "pull", w, l, cur_boot_id, env.now(), cur_inst_id,
+                            "deferred near attempt deadline", existing=ds.get("pending"),
+                        )
+                        ds["outcome"] = "pending_pull"
+                    else:
+                        ds["outcome"] = "missing"
+            else:
+                pulled, linux_attention = _apply_linux_updates(
+                    a, env, state, devices, linux_updates, lsnaps, cur_boot_id, cur_inst_id,
+                    win_trusted, clean_hive, hive_usable, installation_changed, is_boot_run,
+                    imported,
+                )
+                if linux_attention:
+                    needs_attention = True
         _update_session_snapshots(state, is_boot_run, cur_boot_id, env.now(),
                                   lkeys, wkeys, win_trusted and not installation_changed, imported, pushed)
         has_pending = any(

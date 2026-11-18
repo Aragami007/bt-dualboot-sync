@@ -39,9 +39,9 @@ cd bt-dualboot-sync
 sudo ./install.sh
 ```
 
-The installer installs dependencies, copies the executable and service, enables the service, and immediately runs synchronization. It is not a preview-only operation.
+The installer installs dependencies, copies the executable, `win_patch.py`, and systemd unit, clears any leftover uninstall skip-stop flag, runs `--install-init` (migrating corroborated v2 state, tightening private `0o700`/`0o600` permissions, and recording the Windows installation), enables/starts the service, and prints `--status`. It is not a preview-only operation.
 
-On an already-running Ubuntu session, the installer uses `--no-restart`. If it changes Ubuntu keys, restart Bluetooth afterward so BlueZ reloads them (this disconnects active Bluetooth devices):
+On an already-running Ubuntu session, `--install-init` runs with `--no-restart`. If it changes Ubuntu keys, restart Bluetooth afterward so BlueZ reloads them (this disconnects active Bluetooth devices):
 
 ```bash
 sudo systemctl restart bluetooth.service
@@ -85,15 +85,17 @@ Let W be the Windows key, U the Ubuntu key, and S the saved last synchronized ke
 | Device exists only in Ubuntu | Leave it alone; pair once in Windows |
 | Device exists only in Windows | Leave it alone unless `--create` is supplied |
 
-Boot ordering runs synchronization before Bluetooth starts. Shutdown ordering runs it after Bluetooth stops when both units are stopping. Manual runs restart active Bluetooth after changing Ubuntu keys unless `--no-restart` is supplied.
+Boot ordering (`--boot`) runs synchronization before Bluetooth starts. Shutdown ordering (`--shutdown`) runs it after Bluetooth stops. Both lifecycle runs default to a ~10-second attempt budget (`--budget-seconds`), use bounded subprocess timeouts, and avoid starting new commits near the deadline (note: no timing bound guarantees completion under sudden power loss or crashes). Manual runs restart active Bluetooth after changing Ubuntu keys unless `--no-restart` is supplied.
 
 ## Files and backups
 
 | Path | Purpose |
 | --- | --- |
 | `/usr/local/sbin/bt-dualboot-sync` | Installed Python executable |
+| `/usr/local/lib/bt-dualboot-sync/win_patch.py` | In-place Windows hive rehearsal and byte patch module |
 | `/etc/systemd/system/bt-dualboot-sync.service` | Boot/shutdown service |
-| `/var/lib/bt-dualboot-sync/state.json` | Last synchronized keys |
+| `/var/lib/bt-dualboot-sync/state.json` | Versioned v4 state, baselines, boot observations, and pending intents |
+| `/var/lib/bt-dualboot-sync/settings.json` | Persistent settings (such as pull-only mode) |
 | `/var/lib/bt-dualboot-sync/backups/SYSTEM-*` | Windows hive backups; latest five retained |
 | `/var/lib/bt-dualboot-sync/backups/linux-*/` | Backups of changed Ubuntu records |
 
@@ -144,11 +146,10 @@ Test registry writes only against disposable copies before hardware validation. 
 
 ## Uninstall
 
-The current service has a shutdown hook. Stop it while its executable still exists; this invokes one final synchronization. Then remove the installation:
+The uninstall script writes a temporary skip-stop flag so stopping the service suppresses stop-time synchronization, disables and removes the unit and installed files, and reloads systemd:
 
 ```bash
-sudo systemctl stop bt-dualboot-sync.service
 sudo ./uninstall.sh
 ```
 
-State and backups remain in `/var/lib/bt-dualboot-sync/`. The current uninstall script prints an outdated backup path; the path in this README is the actual v2 location.
+State, settings, and backups remain in `/var/lib/bt-dualboot-sync/` by default; pass `--purge` to remove them too (`sudo ./uninstall.sh --purge`).
