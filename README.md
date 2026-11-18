@@ -15,9 +15,9 @@ The current service runs once at Ubuntu startup and again at shutdown. It is **n
 - Reads classic BR/EDR link keys from the Windows SYSTEM registry hive and Ubuntu BlueZ files.
 - Compares both keys with the last synchronized key to infer which side changed.
 - Copies Windows keys into existing Ubuntu device records.
-- Updates existing Windows key values when the partition is writable and the hive passes its header check.
-- Supports status, dry-run, pull-only, and optional creation of Ubuntu records.
-- Backs up changed files and verifies requested Windows key changes on a temporary hive before replacement.
+- Updates existing Windows key values via `win_patch.py` in-place byte patching (rehearsed on a copy with `reged -N`, backed up privately, tracked with durable `write_intent`, and verified on read-back) only when all Windows safety gates pass (persisted installation identity, safe non-forced clean volume/mount, `HiberbootEnabled=0`, `hiberfil.sys` absent, clean hive header, and readable active `ControlSet`).
+- Supports status, dry-run, pull-only (including persistent `--set-pull-only`), and optional creation of Ubuntu records.
+- Backs up changed files privately (`0o700`/`0o600`), protects backups referenced by incomplete intents, and performs conservative interruption recovery (`recover_write_intent`) without ever automatically restoring whole-hive backups.
 
 ## Requirements and initial pairing
 
@@ -103,8 +103,8 @@ Pairing keys and registry backups are sensitive. Do not commit or attach them to
 
 - Missing or conflicting history silently favors Windows and can overwrite a working Ubuntu key. Status currently describes this fallback as Windows being newer.
 - Pairing in Ubuntu is not synchronized immediately. An interrupted shutdown or unwritable Windows partition can leave Windows with an outdated key.
-- The tool trusts writable mount status and a limited hive-header check. These do not constitute complete validation of Windows shutdown state, registry integrity, or replacement-file security metadata.
-- Manual runs can overlap, and Linux updates can race with a running BlueZ process. Process locking and coordinated service handling are pending.
+- **In-place Windows hive patches are not power-loss atomic, and Windows may boot before Ubuntu recovery runs.** If power is lost mid-write and Windows boots first, Windows may observe an incomplete key; subsequent Ubuntu recovery checks safety gates, identity, structural offsets, untouched-content fingerprint, recorded old/new byte alternatives, and current Ubuntu source authorization, refusing recovery (`needs_attention`, no write) on unknown bytes or intervening Windows changes. Whole-hive backups are never restored automatically.
+- Concurrent runs serialize via `sync.lock`; an event-driven BlueZ pairing listener and systemd lifecycle updates are separate tasks.
 - State corruption is treated as missing history. Registry export errors are not consistently distinguished from empty results.
 - An existing `[LinkKey]` section without `Key=` is not repaired correctly.
 - Backup creation can leave the state directory with broader permissions than intended. Explicit private-directory enforcement is pending.

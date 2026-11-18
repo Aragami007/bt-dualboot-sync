@@ -4,9 +4,10 @@ This document records the local tooling/driver versions, synthetic hive rehearsa
 
 ## Live Writer Status
 
-- **New in-place Windows writer in `bt-dualboot-sync`:** **disabled** (not wired or enabled in `bt-dualboot-sync`).
-- Enabling live in-place Windows writes remains gated on passing the root disposable NTFS loop-mount exercise below and completing ticket #8 (durable intent + conservative recovery + safety gates).
-- In-place byte patching is **not atomic under power loss**: if power fails mid-write and Windows boots before Ubuntu can run recovery, Windows may observe an incomplete key.
+- **In-place Windows writer in `bt-dualboot-sync`:** **wired via `win_patch.py` and gated on Ticket #5 safety checks** (`installation_identity`, `mount_safety`, `hive_clean`, `control_set`, `fast_startup_disabled`, `hiberfil_absent`).
+- Before modifying a live hive, `push_to_windows` rehearses on a copy (`win_patch.rehearse_patch`), revalidates source keys, safety policy, and live hive identity, creates a private (`0o700`/`0o600`) verified backup, persists a durable `write_intent`, applies only changed bytes in place (`win_patch.apply_in_place_patch`), verifies full `reged -x` read-back and clean header, and durably commits baseline/intent state.
+- **Non-atomic power-loss & Windows-boot-before-recovery limitation:** In-place byte patching is **not atomic under power loss**. If power fails mid-write and **Windows boots before Ubuntu can run recovery**, Windows may observe an incomplete key. On a later Ubuntu run, `recover_write_intent` revalidates Ticket #5 safety gates, `installation_id`, hive identity, structural offsets, `untouched_sha256`, and source authorization before repairing a recorded old/new byte mixture, refuses recovery (`needs_attention`, no write) on unknown bytes or intervening Windows changes, and **never** automatically restores whole-hive backups.
+- Root disposable NTFS loop-mount verification (`sudo python3 scripts/verify_ntfs_patch.py --driver ntfs3` / `ntfs-3g`) and real hardware dual-boot acceptance remain required on the target root/hardware host.
 
 ## Measured Local Tooling and Driver Versions
 
@@ -33,7 +34,7 @@ All unprivileged checks below ran against synthetic `regf` hives built by `tests
    - Reproduced exact targeted-byte behavior on synthetic hives: identical file size, 4096-byte `regf` header untouched, sequence numbers unchanged, all changed bytes strictly inside the verified 16-byte payload ranges (allowing unchanged bytes inside a targeted payload to remain equal, e.g. 24 changed bytes across two 16-byte edits when 8 bytes matched), and full `reged -x` exports differing **only** in the targeted `Keys\<adapter>\<device>` values in the active ControlSet.
    - Verified fail-closed rejection on simulated length changes, header edits, out-of-range byte edits, non-matching target payloads, malformed/empty/truncated `.reg` exports, and extra/unrelated export diffs.
 3. **Unprivileged disposable NTFS image & local in-place patch (`python3 scripts/verify_ntfs_patch.py --self-test`):**
-   - Verified `mkfs.ntfs -F -q` image creation, `ntfsinfo -m` clean volume check, and `ntfssecaudit -a` volume audit on a 16 MiB sparse image file.
+   - Verified `mkfs.ntfs -F -q` image creation, `ntfsinfo -m` clean volume check, `ntfscp` hive copy-in, and `ntfsinfo -t -F /SYSTEM` MFT/security metadata parsing on a 16 MiB sparse image file (`ntfssecaudit` requires root/loop-mount mode).
    - Verified `win_patch.apply_in_place_patch` (`O_RDWR` + `lseek` + `write` + `fsync` + read-back) on a local synthetic hive with `0o640` permissions and unrelated registry keys: inode, mode, size, `untouched_sha256`, and unrelated registry contents remained unchanged while targeted keys read back the new values via `reged -x`.
    - Verified `scripts/verify_ntfs_patch.py` fails closed with exit code `1` when invoked in real loop-mount mode without root privileges.
 

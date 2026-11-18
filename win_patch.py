@@ -636,7 +636,8 @@ def _read_all_fd(fd):
 
 def apply_in_place_patch(hive_path, result):
     """Apply validated byte patches strictly in place (O_RDWR + seek + write + fsync + readback)."""
-    fd = os.open(hive_path, os.O_RDWR)
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(hive_path, flags)
     try:
         current = _read_all_fd(fd)
         if len(current) != result.hive_size or hashlib.sha256(current).hexdigest() != result.hive_sha256:

@@ -29,6 +29,11 @@ import argparse, contextlib, errno, fcntl, glob, hashlib, json, os, re, shutil, 
 from dataclasses import dataclass
 from typing import Callable
 
+_SELF_DIR = os.path.dirname(os.path.realpath(__file__))
+if _SELF_DIR not in sys.path:
+    sys.path.insert(0, _SELF_DIR)
+import win_patch
+
 BT_DIR = "/var/lib/bluetooth"
 STATE_DIR = "/var/lib/bt-dualboot-sync"
 KEEP_HIVE_BACKUPS = 5
@@ -44,7 +49,10 @@ EXIT_NEEDS_ATTENTION = 1
 EXIT_BUSY = 2
 EXIT_ERROR = 3
 UNSAFE_MOUNT_OPTS = frozenset({"force", "remove_hiberfile", "norecover"})
-INCOMPLETE_INTENT_STATUSES = frozenset({"in_progress", "incomplete", "writing", "unverified"})
+INCOMPLETE_INTENT_STATUSES = frozenset({
+    "pending_write", "written_unverified", "needs_attention",
+    "in_progress", "incomplete", "writing", "unverified",
+})
 SID_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}/[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 KEY_RE = re.compile(r"^[0-9A-Fa-f]{32}$")
@@ -543,9 +551,106 @@ def hive_is_clean(path):
     return s1 == s2
 
 
+def _create_verified_hive_backup(env, hive_bytes):
+    """Create a private 0o600 verified backup of the Windows SYSTEM hive before writing."""
+    _reject_symlink(env.state_dir, "state_dir")
+    ensure_private_dir(env.state_dir)
+    _enforce_private_backup_tree(env.backup_dir)
+    ensure_private_dir(env.backup_dir)
+    base_name = "SYSTEM-" + stamp(env)
+    suffix = 0
+    while True:
+        name = base_name if suffix == 0 else f"{base_name}-{suffix}"
+        bk_path = os.path.join(env.backup_dir, name)
+        if not os.path.lexists(bk_path):
+            break
+        suffix += 1
+    _write_private_bytes_atomic(env.backup_dir, bk_path, ".SYSTEM.bak.tmp-", hive_bytes)
+    verified = _read_bytes_nofollow(bk_path)
+    if verified != hive_bytes or stat.S_IMODE(os.lstat(bk_path).st_mode) != 0o600:
+        raise OSError("Windows hive backup verification failed")
+    return bk_path
+
+
+def _verify_live_hive_readback(env, hive_path, cs, target_entries, expected_untouched_sha256=None):
+    """Verify clean hive header, untouched fingerprint, and complete reged read-back of targets."""
+    _reject_symlink(hive_path, "Windows hive")
+    if not hive_is_clean(hive_path):
+        raise win_patch.PatchError("Windows hive header dirty or invalid after patch")
+    live_bytes = _read_bytes_nofollow(hive_path)
+    if expected_untouched_sha256 is not None:
+        descs, fp = win_patch.map_hive_targets(
+            live_bytes,
+            [(t["adapter"], t["device"], t["new_bytes"]) for t in target_entries],
+            expected_control_set=cs,
+        )
+        if fp != expected_untouched_sha256:
+            raise win_patch.PatchError("untouched-content fingerprint mismatch on read-back")
+        for desc, t in zip(descs, target_entries):
+            if desc.vk_offset != t["vk_offset"] or desc.payload_offset != t["payload_offset"]:
+                raise win_patch.PatchError(f"structural offset drift on read-back for {t['sid']}")
+    with tempfile.TemporaryDirectory(prefix="btsync-verify-") as td:
+        local = os.path.join(td, "SYSTEM")
+        with open(local, "wb") as f:
+            f.write(live_bytes)
+        text, ok, err = reged_export(
+            env, local, f"\\{cs}\\Services\\BTHPORT\\Parameters\\Keys", os.path.join(td, "verify.reg")
+        )
+        if not ok:
+            raise win_patch.PatchError(f"post-patch reged read-back failed ({err})")
+        got, _, _ = parse_reg(text)
+    for t in target_entries:
+        ad = mac_colon(t["adapter"])
+        dv = mac_colon(t["device"])
+        want = t["new_bytes"].upper()
+        if got.get(ad, {}).get(dv) != want:
+            raise win_patch.PatchError(f"post-patch reged read-back key mismatch for {t['sid']}")
+
+
+def _revalidate_push_sources(env, pushes, lsnaps=None):
+    """Re-read Ubuntu records immediately before Windows commit to ensure source authorization."""
+    for ad, dv, new_k, _old_w, sid, _reason, _ble in pushes:
+        exists, sha, key, bad = _read_linux_record_state(env, ad, dv)
+        if not exists or bad or key != new_k:
+            return False, f"Ubuntu source key changed or became invalid for {sid}"
+        if lsnaps and (ad, dv) in lsnaps:
+            snap_sha = lsnaps[(ad, dv)].get("sha256")
+            if snap_sha and sha != snap_sha:
+                return False, f"Ubuntu pairing record changed on disk for {sid}"
+    return True, None
+
+
+def _revalidate_pre_write_policy(wm, cur_inst_id, state):
+    """Re-check Ticket #5 safety gates immediately before taking backup and patching."""
+    if not getattr(wm, "writable", False):
+        return False, "Windows partition is not writable"
+    mnt_ok, mnt_msg = check_mount_safety(wm, write_requested=True)
+    if not mnt_ok:
+        return False, mnt_msg
+    hiber_ok, hiber_msg = check_hiberfil_absent(wm)
+    if not hiber_ok:
+        return False, hiber_msg
+    if not cur_inst_id:
+        return False, "missing stable Windows installation identity"
+    prev_inst = state.get("installation_id") if isinstance(state, dict) else None
+    if prev_inst is not None and prev_inst != cur_inst_id:
+        return False, "Windows installation identity changed"
+    if os.path.islink(wm.hive) or not hive_is_clean(wm.hive):
+        return False, "Windows hive is symlink or not shut down cleanly"
+    return True, None
+
+
 def push_to_windows(env, wm, cs, updates, dry_run, safety_ok=True, safety_reasons=(),
-                    protected_backups=()):
-    """updates: list of (adapter, device, key). Returns True on verified success."""
+                    protected_backups=(), state=None, cur_boot_id=None, cur_inst_id=None,
+                    lsnaps=None, expected_hive_sha256=None):
+    """Rehearse, back up, persist intent, patch in place, and verify Windows key exports.
+
+    `updates` accepts either 3-tuples (adapter, device, key) or full 7-tuples
+    (adapter, device, new_key, old_win_key, sid, reason, ble_present).
+    Returns True on verified success, False if blocked/aborted before live write.
+    When an error happens after `write_intent` is persisted, leaves `state['write_intent']`
+    active on disk and returns False (or lets simulated crash exceptions propagate).
+    """
     if not safety_ok:
         for reason in safety_reasons:
             env.log(f"  Windows write blocked by safety policy: {reason}")
@@ -553,44 +658,351 @@ def push_to_windows(env, wm, cs, updates, dry_run, safety_ok=True, safety_reason
     if not wm.writable:
         env.log("  Windows partition is not writable (Fast Startup/hibernation on, or mounted read-only) — will retry next run")
         return False
-    if not hive_is_clean(wm.hive):
+    if os.path.islink(wm.hive) or not hive_is_clean(wm.hive):
         env.log("  Windows registry was not shut down cleanly — not touching it, will retry next run")
         return False
     if dry_run:
         return True
-    with tempfile.TemporaryDirectory() as td:
-        work = os.path.join(td, "SYSTEM")
-        shutil.copyfile(wm.hive, work)
-        reg = ["Windows Registry Editor Version 5.00", ""]
-        for adapter, dev, key in updates:
-            reg.append(f"[{PREFIX}\\{cs}\\Services\\BTHPORT\\Parameters\\Keys\\{mac_plain(adapter)}]")
-            reg.append(f'"{mac_plain(dev)}"=hex:' + ",".join(key[i:i + 2].lower() for i in range(0, 32, 2)))
-            reg.append("")
-        rf = os.path.join(td, "in.reg")
-        with open(rf, "w", newline="\r\n") as f:
-            f.write("\n".join(reg) + "\n")
-        # -C commit without asking, -N only overwrite existing same-size values (no new allocations)
-        r = env.run(["reged", "-I", "-C", "-N", work, PREFIX, rf])
-        text, ok, _ = reged_export(env, work, f"\\{cs}\\Services\\BTHPORT\\Parameters\\Keys", os.path.join(td, "v.reg"))
-        got, _, _ = parse_reg(text) if ok else ({}, {}, {})
-        bad = [d for a, d, k in updates if got.get(a, {}).get(d) != k]
-        if not ok or bad or not hive_is_clean(work):
-            env.log(f"  registry edit did not verify ({', '.join(bad) or 'header'}) — Windows left untouched")
-            if r.stderr.strip():
-                env.log("  reged: " + r.stderr.strip().splitlines()[-1])
+    if not shutil.which("reged"):
+        raise SystemExit(f"[{TAG}] 'reged' missing — sudo apt install chntpw")
+
+    pushes = []
+    for item in updates:
+        if len(item) == 3:
+            ad, dv, new_k = item
+            pushes.append((ad, dv, new_k, None, f"{ad}/{dv}", "push", False))
+        else:
+            pushes.append(item)
+
+    src_ok, src_err = _revalidate_push_sources(env, pushes, lsnaps=lsnaps)
+    if not src_ok:
+        env.log(f"  aborting Windows export: {src_err}")
+        return False
+
+    targets = [(ad, dv, new_k) for ad, dv, new_k, *_ in pushes]
+    try:
+        rehearsal = win_patch.rehearse_patch(
+            wm.hive, targets, run_fn=env.run, prefix=PREFIX, expected_control_set=cs
+        )
+    except win_patch.PatchError as exc:
+        env.log(f"  Windows patch rehearsal rejected edit ({exc}) — Windows left untouched")
+        return False
+
+    if expected_hive_sha256 is not None and rehearsal.hive_sha256 != expected_hive_sha256:
+        env.log("  aborting Windows export: live hive changed after initial scan — will re-plan")
+        return False
+
+    for desc, (_ad, _dv, _new_k, old_w, sid, _r, _b) in zip(rehearsal.descriptors, pushes):
+        if old_w is not None and desc.old_bytes.hex().upper() != old_w.upper():
+            env.log(f"  aborting Windows export: target {sid} changed on disk before commit — will re-plan")
             return False
-        # Back up the real hive, then replace it with the verified copy.
-        ensure_private_dir(env.backup_dir)
-        bk = os.path.join(env.backup_dir, "SYSTEM-" + stamp(env))
-        shutil.copy2(wm.hive, bk)
-        os.chmod(bk, 0o600)
-        _prune_hive_backups(env.backup_dir, protected_backups)
-        tmp_dst = wm.hive + ".btsync-new"
-        shutil.copyfile(work, tmp_dst)
-        os.replace(tmp_dst, wm.hive)
+
+    # Revalidate source keys, safety policy, and live hive byte-identity immediately before commit.
+    src_ok, src_err = _revalidate_push_sources(env, pushes, lsnaps=lsnaps)
+    if not src_ok:
+        env.log(f"  aborting Windows export before commit: {src_err}")
+        return False
+    pol_ok, pol_err = _revalidate_pre_write_policy(wm, cur_inst_id, state)
+    if not pol_ok:
+        env.log(f"  Windows write blocked by pre-commit safety revalidation: {pol_err}")
+        return False
+
+    _reject_symlink(wm.hive, "Windows hive")
+    hive_stat = os.lstat(wm.hive)
+    live_bytes = _read_bytes_nofollow(wm.hive)
+    if len(live_bytes) != rehearsal.hive_size or hashlib.sha256(live_bytes).hexdigest() != rehearsal.hive_sha256:
+        env.log("  aborting Windows export: live hive bytes changed after rehearsal — will re-plan")
+        return False
+
+    bk_path = _create_verified_hive_backup(env, live_bytes)
+    _prune_hive_backups(env.backup_dir, set(protected_backups) | {bk_path})
+
+    target_entries = [
+        {
+            "sid": sid,
+            "adapter": desc.adapter,
+            "device": desc.device,
+            "vk_offset": desc.vk_offset,
+            "payload_offset": desc.payload_offset,
+            "old_bytes": desc.old_bytes.hex().upper(),
+            "new_bytes": desc.new_bytes.hex().upper(),
+            "source_ubuntu_key": new_k.upper(),
+        }
+        for desc, (_ad, _dv, new_k, _old_w, sid, _r, _b) in zip(rehearsal.descriptors, pushes)
+    ]
+
+    if state is not None:
+        state["write_intent"] = {
+            "status": "pending_write",
+            "installation_id": cur_inst_id,
+            "control_set": rehearsal.control_set,
+            "hive_identity": {
+                "size": rehearsal.hive_size,
+                "sha256": rehearsal.hive_sha256,
+                "ino": hive_stat.st_ino,
+                "dev": hive_stat.st_dev,
+            },
+            "backup_path": bk_path,
+            "backup_sha256": rehearsal.hive_sha256,
+            "untouched_sha256": rehearsal.untouched_sha256,
+            "devices": [t["sid"] for t in target_entries],
+            "targets": target_entries,
+            "created_at": env.now(),
+            "created_boot_id": cur_boot_id,
+        }
+        save_state(env, state)
+
+    try:
+        _reject_symlink(wm.hive, "Windows hive")
+        win_patch.apply_in_place_patch(wm.hive, rehearsal)
         env.run(["sync"])
-        env.log(f"  Windows registry updated (backup: {bk})")
-        return True
+        if state is not None and isinstance(state.get("write_intent"), dict):
+            state["write_intent"]["status"] = "written_unverified"
+            save_state(env, state)
+        _verify_live_hive_readback(
+            env, wm.hive, rehearsal.control_set, target_entries,
+            expected_untouched_sha256=rehearsal.untouched_sha256,
+        )
+    except (win_patch.PatchError, OSError) as exc:
+        env.log(f"  Windows in-place patch or verification failed ({exc}); write_intent retained for recovery")
+        return False
+
+    env.log(f"  Windows registry updated in place ({rehearsal.changed_byte_count} bytes; backup: {bk_path})")
+    return True
+
+
+def _validate_write_intent_schema(intent):
+    """Validate structural completeness of a persisted write_intent before recovery."""
+    if not isinstance(intent, dict):
+        return False, "write_intent is not a dict"
+    for req_str in ("installation_id", "control_set", "untouched_sha256", "backup_path"):
+        val = intent.get(req_str)
+        if not isinstance(val, str) or not val:
+            return False, f"write_intent missing required {req_str}"
+    hi = intent.get("hive_identity")
+    if not isinstance(hi, dict):
+        return False, "write_intent missing hive_identity"
+    hsize = hi.get("size")
+    hsha = hi.get("sha256")
+    if isinstance(hsize, bool) or not isinstance(hsize, int) or hsize < win_patch.REGF_HEADER_SIZE * 2:
+        return False, "write_intent invalid hive_identity.size"
+    if not isinstance(hsha, str) or len(hsha) != 64:
+        return False, "write_intent invalid hive_identity.sha256"
+    targets = intent.get("targets")
+    if not isinstance(targets, list) or not targets:
+        return False, "write_intent missing targets"
+    seen = set()
+    for t in targets:
+        if not isinstance(t, dict):
+            return False, "write_intent target entry is not a dict"
+        sid = t.get("sid")
+        ad = t.get("adapter")
+        dv = t.get("device")
+        if not isinstance(sid, str) or not SID_RE.match(sid):
+            return False, f"write_intent invalid target sid: {sid!r}"
+        try:
+            norm_ad = win_patch.normalize_mac(ad)
+            norm_dv = win_patch.normalize_mac(dv)
+        except win_patch.PatchError as exc:
+            return False, f"write_intent invalid target MAC ({exc})"
+        if f"{mac_colon(norm_ad)}/{mac_colon(norm_dv)}" != sid.upper():
+            return False, f"write_intent target sid/MAC mismatch for {sid}"
+        if (norm_ad, norm_dv) in seen:
+            return False, f"write_intent duplicate target {sid}"
+        seen.add((norm_ad, norm_dv))
+        for off_k in ("vk_offset", "payload_offset"):
+            ov = t.get(off_k)
+            if isinstance(ov, bool) or not isinstance(ov, int) or ov < win_patch.REGF_HEADER_SIZE:
+                return False, f"write_intent invalid {off_k} for {sid}"
+        for hex_k in ("old_bytes", "new_bytes", "source_ubuntu_key"):
+            hv = t.get(hex_k)
+            if not isinstance(hv, str) or not KEY_RE.match(hv):
+                return False, f"write_intent invalid {hex_k} for {sid}"
+        if t["new_bytes"].upper() != t["source_ubuntu_key"].upper():
+            return False, f"write_intent source_ubuntu_key != new_bytes for {sid}"
+    return True, None
+
+
+def recover_write_intent(env, wm, state, cur_boot_id, cur_inst_id, installation_changed,
+                         clean_hive, hive_usable, cs, fs_ok, fs_detail, effective_pull_only,
+                         pushed=None):
+    """Conservatively recover or refuse an incomplete write_intent.
+
+    Never automatically restores a whole-hive backup.
+    Returns dict: {'active': bool, 'wrote': bool, 'needs_attention': bool}.
+    """
+    intent = state.get("write_intent")
+    if not isinstance(intent, dict) or intent.get("status") in (None, "complete"):
+        return {"active": False, "wrote": False, "needs_attention": False}
+
+    log = env.log
+    # 1. Revalidate Ticket #5 write safety policy (with write_requested=True).
+    _, write_safety_ok, write_safety_reasons = evaluate_windows_safety(
+        wm, cs, clean_hive, hive_usable, cur_inst_id, installation_changed,
+        fs_ok, fs_detail, write_requested=True,
+    )
+    if effective_pull_only:
+        write_safety_ok = False
+        write_safety_reasons = list(write_safety_reasons) + ["pull-only mode blocks write intent recovery"]
+    if not write_safety_ok:
+        log(f"write_intent recovery refused by safety policy: {'; '.join(write_safety_reasons)}")
+        return {"active": True, "wrote": False, "needs_attention": True}
+
+    # 2. Validate structural schema and installation identity.
+    schema_ok, schema_err = _validate_write_intent_schema(intent)
+    if not schema_ok:
+        log(f"write_intent recovery refused ({schema_err}); requires attention without recovery write")
+        return {"active": True, "wrote": False, "needs_attention": True}
+    if intent["installation_id"] != cur_inst_id:
+        log(
+            f"write_intent recovery refused: installation_id mismatch "
+            f"(expected {intent['installation_id']}, found {cur_inst_id})"
+        )
+        return {"active": True, "wrote": False, "needs_attention": True}
+
+    # 3. Validate hive identity, structural offsets, and untouched-content fingerprint.
+    try:
+        _reject_symlink(wm.hive, "Windows hive")
+        hive_stat = os.lstat(wm.hive)
+        live_bytes = _read_bytes_nofollow(wm.hive)
+        hi = intent["hive_identity"]
+        if len(live_bytes) != hi["size"]:
+            raise win_patch.PatchError(f"hive size changed ({hi['size']} -> {len(live_bytes)})")
+        if hi.get("ino") is not None and hive_stat.st_ino != hi["ino"]:
+            raise win_patch.PatchError(f"hive inode changed ({hi['ino']} -> {hive_stat.st_ino})")
+        targets = [(t["adapter"], t["device"], t["new_bytes"]) for t in intent["targets"]]
+        descriptors, cur_untouched = win_patch.map_hive_targets(
+            live_bytes, targets, expected_control_set=intent["control_set"]
+        )
+        if cur_untouched != intent["untouched_sha256"]:
+            raise win_patch.PatchError("untouched-content fingerprint mismatch (intervening hive change)")
+        for desc, t in zip(descriptors, intent["targets"]):
+            if desc.control_set != intent["control_set"]:
+                raise win_patch.PatchError(f"ControlSet changed for {t['sid']}")
+            if desc.vk_offset != t["vk_offset"] or desc.payload_offset != t["payload_offset"]:
+                raise win_patch.PatchError(
+                    f"hive layout offset changed for {t['sid']} "
+                    f"(vk {t['vk_offset']}!={desc.vk_offset} or payload {t['payload_offset']}!={desc.payload_offset})"
+                )
+    except (win_patch.PatchError, OSError) as exc:
+        log(f"write_intent recovery refused ({exc}); requires attention without recovery write")
+        return {"active": True, "wrote": False, "needs_attention": True}
+
+    # 4. Classify each target's current payload bytes against recorded old/new bytes.
+    classified = []
+    for desc, t in zip(descriptors, intent["targets"]):
+        cur_bytes = desc.old_bytes
+        old_bytes = bytes.fromhex(t["old_bytes"])
+        new_bytes = bytes.fromhex(t["new_bytes"])
+        if cur_bytes == new_bytes:
+            kind = "all_new"
+        elif cur_bytes == old_bytes:
+            kind = "all_old"
+        elif all(cur_bytes[i] in (old_bytes[i], new_bytes[i]) for i in range(win_patch.KEY_LEN)):
+            kind = "mixed"
+        else:
+            kind = "unknown"
+        classified.append((kind, desc, t, cur_bytes, new_bytes))
+
+    kinds = [k for k, *_ in classified]
+    if "unknown" in kinds:
+        log("write_intent recovery refused: unknown payload bytes or third key detected; requires attention without recovery write")
+        return {"active": True, "wrote": False, "needs_attention": True}
+
+    devices = state.setdefault("devices", {})
+
+    if all(k == "all_new" for k in kinds):
+        try:
+            _verify_live_hive_readback(
+                env, wm.hive, intent["control_set"], intent["targets"],
+                expected_untouched_sha256=intent["untouched_sha256"],
+            )
+        except (win_patch.PatchError, OSError) as exc:
+            log(f"write_intent recovery read-back verification failed ({exc}); requires attention without recovery write")
+            return {"active": True, "wrote": False, "needs_attention": True}
+        for _k, _desc, t, _cur, _new in classified:
+            sid = t["sid"]
+            ds = devices.setdefault(sid, {"baseline": None, "pending": None})
+            new_hex = t["new_bytes"].upper()
+            ds["baseline"] = new_hex
+            ds["pending"] = None
+            ds["last_synced_at"] = env.now()
+            if pushed is not None:
+                pushed[sid] = new_hex
+        state["write_intent"] = None
+        save_state(env, state)
+        log("recovered interrupted Windows write: verified all targeted keys already committed")
+        return {"active": False, "wrote": False, "needs_attention": False}
+
+    if all(k == "all_old" for k in kinds):
+        if hashlib.sha256(live_bytes).hexdigest() != intent["hive_identity"]["sha256"]:
+            log("write_intent recovery refused: all-old payloads but full hive SHA-256 mismatch")
+            return {"active": True, "wrote": False, "needs_attention": True}
+        state["write_intent"] = None
+        save_state(env, state)
+        log("cleared unapplied Windows write intent (hive payloads unchanged); re-planning from current pairing state")
+        return {"active": False, "wrote": False, "needs_attention": False}
+
+    # Mixed bytes (or partial multi-target completion): require current Ubuntu source authorization.
+    for _k, _desc, t, _cur, _new in classified:
+        ad = mac_colon(t["adapter"])
+        dv = mac_colon(t["device"])
+        exists, _sha, u_key, u_bad = _read_linux_record_state(env, ad, dv)
+        if not exists or u_bad or u_key != t["source_ubuntu_key"].upper():
+            log(
+                f"write_intent recovery refused for {t['sid']}: current Ubuntu source no longer "
+                "authorizes intended value; requires attention without recovery write"
+            )
+            return {"active": True, "wrote": False, "needs_attention": True}
+
+    recovery_descs = []
+    changed_count = 0
+    for _k, desc, _t, cur_bytes, new_bytes in classified:
+        changed_count += sum(1 for a_b, b_b in zip(cur_bytes, new_bytes) if a_b != b_b)
+        recovery_descs.append(
+            win_patch.PatchDescriptor(
+                adapter=desc.adapter,
+                device=desc.device,
+                control_set=desc.control_set,
+                vk_offset=desc.vk_offset,
+                payload_offset=desc.payload_offset,
+                old_bytes=cur_bytes,
+                new_bytes=new_bytes,
+            )
+        )
+    recovery_res = win_patch.RehearsalResult(
+        control_set=intent["control_set"],
+        hive_sha256=hashlib.sha256(live_bytes).hexdigest(),
+        untouched_sha256=intent["untouched_sha256"],
+        descriptors=tuple(recovery_descs),
+        changed_byte_count=changed_count,
+        hive_size=len(live_bytes),
+    )
+    try:
+        _reject_symlink(wm.hive, "Windows hive")
+        win_patch.apply_in_place_patch(wm.hive, recovery_res)
+        env.run(["sync"])
+        _verify_live_hive_readback(
+            env, wm.hive, intent["control_set"], intent["targets"],
+            expected_untouched_sha256=intent["untouched_sha256"],
+        )
+    except (win_patch.PatchError, OSError) as exc:
+        log(f"write_intent mixed-byte recovery failed ({exc}); requires attention")
+        return {"active": True, "wrote": False, "needs_attention": True}
+
+    for _k, _desc, t, _cur, _new in classified:
+        sid = t["sid"]
+        ds = devices.setdefault(sid, {"baseline": None, "pending": None})
+        new_hex = t["new_bytes"].upper()
+        ds["baseline"] = new_hex
+        ds["pending"] = None
+        ds["last_synced_at"] = env.now()
+        if pushed is not None:
+            pushed[sid] = new_hex
+    state["write_intent"] = None
+    save_state(env, state)
+    log(f"recovered interrupted Windows write in place ({changed_count} remaining bytes) and verified read-back")
+    return {"active": False, "wrote": True, "needs_attention": False}
 
 
 # =============================================================== Ubuntu side
@@ -664,7 +1076,9 @@ def _collect_protected_backups(state):
             out.add(os.path.normpath(os.path.abspath(obj)))
 
     if isinstance(state, dict):
-        _walk(state.get("write_intent"))
+        wi = state.get("write_intent")
+        if isinstance(wi, dict) and wi.get("status") != "complete":
+            _walk(wi)
         _walk(state.get("recovery"))
         for ds in (state.get("devices") or {}).values():
             if isinstance(ds, dict):
@@ -1250,7 +1664,7 @@ def _intent_blocks_device(top_intent, sid):
     if status is None or status == "complete":
         return False
     targets = top_intent.get("devices")
-    if targets is None:
+    if targets is None or not isinstance(targets, list):
         return True
     return sid in targets
 
@@ -1988,6 +2402,12 @@ def _run_sync_body(a, env, inspect_only):
                 log(f"error: Windows installation identity changed (expected {prev_inst_id}, found {cur_inst_id}); refusing synchronization without explicit re-selection")
                 needs_attention = True
 
+            pre_hive_sha256 = None
+            if not inspect_only and os.path.isfile(wm.hive) and not os.path.islink(wm.hive):
+                try:
+                    pre_hive_sha256 = hashlib.sha256(_read_bytes_nofollow(wm.hive)).hexdigest()
+                except OSError:
+                    pre_hive_sha256 = None
             clean_hive = hive_is_clean(wm.hive)
             wkeys, winvalid, wble, cs, hive_ok, fs_ok, fs_detail, export_err = windows_keys(env, wm.hive)
             hive_usable = bool(cs and hive_ok and not export_err)
@@ -2026,6 +2446,29 @@ def _run_sync_body(a, env, inspect_only):
 
             if not installation_changed:
                 _reconcile_v2_candidates(state, state_meta["v2_baselines"], lkeys, wkeys, win_trusted)
+
+            if not inspect_only and isinstance(state.get("write_intent"), dict) and state["write_intent"].get("status") not in (None, "complete"):
+                rec = recover_write_intent(
+                    env, wm, state, cur_boot_id, cur_inst_id, installation_changed,
+                    clean_hive, hive_usable, cs, fs_ok, fs_detail, effective_pull_only,
+                    pushed=pushed,
+                )
+                if rec["needs_attention"]:
+                    needs_attention = True
+                if rec["wrote"]:
+                    if os.path.isfile(wm.hive) and not os.path.islink(wm.hive):
+                        try:
+                            pre_hive_sha256 = hashlib.sha256(_read_bytes_nofollow(wm.hive)).hexdigest()
+                        except OSError:
+                            pre_hive_sha256 = None
+                    clean_hive = hive_is_clean(wm.hive)
+                    wkeys, winvalid, wble, cs, hive_ok, fs_ok, fs_detail, export_err = windows_keys(env, wm.hive)
+                    hive_usable = bool(cs and hive_ok and not export_err)
+                    win_trusted = clean_hive and hive_usable
+                    safety_checks, safety_ok, safety_reasons = evaluate_windows_safety(
+                        wm, cs, clean_hive, hive_usable, cur_inst_id, installation_changed,
+                        fs_ok, fs_detail, write_requested=mount_write,
+                    )
 
             devices = state.setdefault("devices", {})
             state_adapters = {sid.split("/", 1)[0] for sid in devices}
@@ -2164,27 +2607,52 @@ def _run_sync_body(a, env, inspect_only):
                             ds["outcome"] = act
 
             if pushes:
-                ok_push = push_to_windows(
-                    env, wm, cs, [(ad, dv, k) for ad, dv, k, _, _, _, _ in pushes],
-                    a.dry_run, safety_ok=safety_ok, safety_reasons=safety_reasons,
-                    protected_backups=_collect_protected_backups(state),
-                )
-                if not a.dry_run:
-                    block_reason = "; ".join(safety_reasons) if not safety_ok else None
-                    for _, _, k, target_w, sid, reason, ble_present in pushes:
+                if not a.dry_run and isinstance(state.get("write_intent"), dict) and state["write_intent"].get("status") not in (None, "complete"):
+                    log("  unresolved write_intent blocks starting a new Windows export")
+                    for _, _, k, target_w, sid, reason, _ble in pushes:
                         ds = devices[sid]
+                        ds["pending"] = _make_pending(
+                            "push", k, target_w, cur_boot_id, env.now(), cur_inst_id,
+                            "unresolved write_intent blocks new Windows writes", existing=ds.get("pending"),
+                        )
+                        ds["outcome"] = "pending_push"
+                else:
+                    ok_push = push_to_windows(
+                        env, wm, cs, pushes,
+                        a.dry_run, safety_ok=safety_ok, safety_reasons=safety_reasons,
+                        protected_backups=_collect_protected_backups(state),
+                        state=None if a.dry_run else state,
+                        cur_boot_id=cur_boot_id,
+                        cur_inst_id=cur_inst_id,
+                        lsnaps=lsnaps,
+                        expected_hive_sha256=pre_hive_sha256,
+                    )
+                    if not a.dry_run:
+                        block_reason = "; ".join(safety_reasons) if not safety_ok else None
+                        intent_active = (
+                            isinstance(state.get("write_intent"), dict)
+                            and state["write_intent"].get("status") not in (None, "complete")
+                        )
+                        for _, _, k, target_w, sid, reason, ble_present in pushes:
+                            ds = devices[sid]
+                            if ok_push:
+                                ds["baseline"] = k
+                                ds["pending"] = None
+                                ds["last_synced_at"] = env.now()
+                                ds["outcome"] = "partially_supported" if ble_present else "in_sync"
+                                pushed[sid] = k
+                            elif intent_active:
+                                ds["outcome"] = "blocked_intent"
+                                needs_attention = True
+                            else:
+                                ds["pending"] = _make_pending(
+                                    "push", k, target_w, cur_boot_id, env.now(), cur_inst_id,
+                                    block_reason or reason, existing=ds.get("pending"),
+                                )
+                                ds["outcome"] = "pending_push"
                         if ok_push:
-                            ds["baseline"] = k
-                            ds["pending"] = None
-                            ds["last_synced_at"] = env.now()
-                            ds["outcome"] = "partially_supported" if ble_present else "in_sync"
-                            pushed[sid] = k
-                        else:
-                            ds["pending"] = _make_pending(
-                                "push", k, target_w, cur_boot_id, env.now(), cur_inst_id,
-                                block_reason or reason, existing=ds.get("pending"),
-                            )
-                            ds["outcome"] = "pending_push"
+                            state["write_intent"] = None
+                            save_state(env, state)
 
         if a.status:
             log(f"Last successful sync: {_format_timestamp(state.get('last_successful_sync_at'))}")

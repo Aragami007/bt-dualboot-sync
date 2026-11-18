@@ -335,10 +335,14 @@ class RegedRehearsalAndInPlacePatchTests(unittest.TestCase):
                         run_fn=make_fake_runner(mode),
                     )
 
-    def test_live_in_place_writer_remains_disabled_in_bt_dualboot_sync(self):
+    def test_live_in_place_writer_uses_win_patch_and_safety_gates(self):
         src = open(TOOL_PATH, encoding="utf-8").read()
-        self.assertNotIn("win_patch", src)
-        self.assertNotIn("apply_in_place_patch", src)
+        self.assertIn("win_patch", src)
+        self.assertIn("rehearse_patch", src)
+        self.assertIn("apply_in_place_patch", src)
+        self.assertIn("evaluate_windows_safety", src)
+        self.assertNotIn(".btsync-new", src)
+        self.assertNotIn("os.replace(tmp_dst, wm.hive)", src)
 
     def test_apply_in_place_patch_refuses_modified_hive(self):
         raw = make_system_hive(keys={"001122334455": {"aabbccddeeff": KEY_OLD_1}})
