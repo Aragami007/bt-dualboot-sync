@@ -26,11 +26,11 @@ Runs automatically at every Ubuntu boot and shutdown (systemd). Manual use, as r
   bt-dualboot-sync --no-restart don't restart bluetooth.service after changing keys
 """
 import argparse, glob, json, os, re, shutil, struct, subprocess, sys, tempfile, time
+from dataclasses import dataclass
+from typing import Callable
 
 BT_DIR = "/var/lib/bluetooth"
 STATE_DIR = "/var/lib/bt-dualboot-sync"
-STATE_FILE = os.path.join(STATE_DIR, "state.json")
-BACKUP_DIR = os.path.join(STATE_DIR, "backups")
 KEEP_HIVE_BACKUPS = 5
 PREFIX = "HKEY_LOCAL_MACHINE\\SYSTEM"
 TAG = "bt-dualboot-sync"
@@ -43,6 +43,61 @@ def log(msg):
 def run(cmd, check=False, **kw):
     return subprocess.run(cmd, check=check, text=True, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kw)
+
+
+class Bluez:
+    """Real BlueZ service control. Tests substitute a disposable stand-in."""
+
+    def is_active(self):
+        return run(["systemctl", "is-active", "--quiet", "bluetooth"]).returncode == 0
+
+    def restart(self):
+        run(["systemctl", "restart", "bluetooth"])
+
+
+def boot_id():
+    with open("/proc/sys/kernel/random/boot_id") as f:
+        return f.read().strip()
+
+
+def no_probe(adapter, dev):
+    raise NotImplementedError("connection probing is not part of the v2 behaviour")
+
+
+@dataclass
+class Env:
+    """Everything the engine touches outside its own logic. run_sync() never reaches the
+    host except through these fields, so tests give it disposable stores and stand-ins.
+
+    bt_dir/state_dir: Ubuntu pairing store and the tool's own state/backup store.
+    run:     executes the registry tool (and other helper commands).
+    mount:   mount(device, write) -> context manager exposing .hive and .writable.
+    bluez:   object with is_active() and restart().
+    now:     seconds since the epoch.   boot_id: kernel boot identifier.
+    probe:   connection probe (adapter, device).   log: receives each message line.
+    """
+    bt_dir: str
+    state_dir: str
+    run: Callable
+    mount: Callable
+    bluez: object
+    now: Callable
+    boot_id: Callable
+    probe: Callable
+    log: Callable
+
+    @property
+    def state_file(self):
+        return os.path.join(self.state_dir, "state.json")
+
+    @property
+    def backup_dir(self):
+        return os.path.join(self.state_dir, "backups")
+
+
+def real_env():
+    return Env(bt_dir=BT_DIR, state_dir=STATE_DIR, run=run, mount=WindowsMount, bluez=Bluez(),
+               now=time.time, boot_id=boot_id, probe=no_probe, log=log)
 
 
 def mac_colon(raw):
@@ -129,15 +184,15 @@ class WindowsMount:
                 pass
 
 
-def reged_export(hive, key, out):
-    run(["reged", "-x", hive, PREFIX, key, out])
+def reged_export(env, hive, key, out):
+    env.run(["reged", "-x", hive, PREFIX, key, out])
     if os.path.isfile(out) and os.path.getsize(out) > 0:
         return open(out, encoding="utf-8", errors="replace").read()
     return ""
 
 
-def current_controlset(hive, td):
-    m = re.search(r'"Current"=dword:([0-9a-fA-F]{8})', reged_export(hive, "\\Select", os.path.join(td, "sel.reg")))
+def current_controlset(env, hive, td):
+    m = re.search(r'"Current"=dword:([0-9a-fA-F]{8})', reged_export(env, hive, "\\Select", os.path.join(td, "sel.reg")))
     return f"ControlSet{int(m.group(1), 16):03d}" if m else "ControlSet001"
 
 
@@ -162,14 +217,14 @@ def parse_reg(text):
     return result
 
 
-def windows_keys(hive):
+def windows_keys(env, hive):
     if not shutil.which("reged"):
         raise SystemExit(f"[{TAG}] 'reged' missing — sudo apt install chntpw")
     with tempfile.TemporaryDirectory() as td:
         local = os.path.join(td, "SYSTEM")
         shutil.copyfile(hive, local)
-        cs = current_controlset(local, td)
-        text = reged_export(local, f"\\{cs}\\Services\\BTHPORT\\Parameters\\Keys", os.path.join(td, "k.reg"))
+        cs = current_controlset(env, local, td)
+        text = reged_export(env, local, f"\\{cs}\\Services\\BTHPORT\\Parameters\\Keys", os.path.join(td, "k.reg"))
         return parse_reg(text), cs
 
 
@@ -183,13 +238,13 @@ def hive_is_clean(path):
     return s1 == s2
 
 
-def push_to_windows(wm, cs, updates, dry_run):
+def push_to_windows(env, wm, cs, updates, dry_run):
     """updates: list of (adapter, device, key). Returns True on verified success."""
     if not wm.writable:
-        log("  Windows partition is not writable (Fast Startup/hibernation on, or mounted read-only) — will retry next run")
+        env.log("  Windows partition is not writable (Fast Startup/hibernation on, or mounted read-only) — will retry next run")
         return False
     if not hive_is_clean(wm.hive):
-        log("  Windows registry was not shut down cleanly — not touching it, will retry next run")
+        env.log("  Windows registry was not shut down cleanly — not touching it, will retry next run")
         return False
     if dry_run:
         return True
@@ -205,38 +260,42 @@ def push_to_windows(wm, cs, updates, dry_run):
         with open(rf, "w", newline="\r\n") as f:
             f.write("\n".join(reg) + "\n")
         # -C commit without asking, -N only overwrite existing same-size values (no new allocations)
-        r = run(["reged", "-I", "-C", "-N", work, PREFIX, rf])
-        got, _ = (parse_reg(reged_export(work, f"\\{cs}\\Services\\BTHPORT\\Parameters\\Keys",
+        r = env.run(["reged", "-I", "-C", "-N", work, PREFIX, rf])
+        got, _ = (parse_reg(reged_export(env, work, f"\\{cs}\\Services\\BTHPORT\\Parameters\\Keys",
                                          os.path.join(td, "v.reg"))), None)
         bad = [d for a, d, k in updates if got.get(a, {}).get(d) != k]
         if bad or not hive_is_clean(work):
-            log(f"  registry edit did not verify ({', '.join(bad) or 'header'}) — Windows left untouched")
+            env.log(f"  registry edit did not verify ({', '.join(bad) or 'header'}) — Windows left untouched")
             if r.stderr.strip():
-                log("  reged: " + r.stderr.strip().splitlines()[-1])
+                env.log("  reged: " + r.stderr.strip().splitlines()[-1])
             return False
         # Back up the real hive, then replace it with the verified copy.
-        os.makedirs(BACKUP_DIR, exist_ok=True)
-        bk = os.path.join(BACKUP_DIR, "SYSTEM-" + time.strftime("%Y%m%d-%H%M%S"))
+        os.makedirs(env.backup_dir, exist_ok=True)
+        bk = os.path.join(env.backup_dir, "SYSTEM-" + stamp(env))
         shutil.copy2(wm.hive, bk)
-        old = sorted(glob.glob(os.path.join(BACKUP_DIR, "SYSTEM-*")))
+        old = sorted(glob.glob(os.path.join(env.backup_dir, "SYSTEM-*")))
         for o in old[:-KEEP_HIVE_BACKUPS]:
             os.remove(o)
         tmp_dst = wm.hive + ".btsync-new"
         shutil.copyfile(work, tmp_dst)
         os.replace(tmp_dst, wm.hive)
-        run(["sync"])
-        log(f"  Windows registry updated (backup: {bk})")
+        env.run(["sync"])
+        env.log(f"  Windows registry updated (backup: {bk})")
         return True
 
 
 # =============================================================== Ubuntu side
-def linux_info_path(adapter, dev):
-    return os.path.join(BT_DIR, adapter, dev, "info")
+def stamp(env):
+    return time.strftime("%Y%m%d-%H%M%S", time.localtime(env.now()))
 
 
-def linux_keys():
+def linux_info_path(env, adapter, dev):
+    return os.path.join(env.bt_dir, adapter, dev, "info")
+
+
+def linux_keys(env):
     keys = {}
-    for p in glob.glob(os.path.join(BT_DIR, "??:??:??:??:??:??", "??:??:??:??:??:??", "info")):
+    for p in glob.glob(os.path.join(env.bt_dir, "??:??:??:??:??:??", "??:??:??:??:??:??", "info")):
         dev_dir = os.path.dirname(p)
         adapter, dev = os.path.basename(os.path.dirname(dev_dir)), os.path.basename(dev_dir)
         k = current_key(open(p, encoding="utf-8", errors="replace").read())
@@ -257,8 +316,8 @@ def set_key(info, key):
     return info.rstrip("\n") + f"\n\n[LinkKey]\nKey={key}\nType=4\nPINLength=0\n"
 
 
-def device_name(adapter, dev):
-    p = linux_info_path(adapter, dev)
+def device_name(env, adapter, dev):
+    p = linux_info_path(env, adapter, dev)
     if os.path.isfile(p):
         m = re.search(r"^Name=(.*)$", open(p, encoding="utf-8", errors="replace").read(), re.M)
         if m:
@@ -266,10 +325,10 @@ def device_name(adapter, dev):
     return dev
 
 
-def write_linux_key(adapter, dev, key, create=False):
-    p = linux_info_path(adapter, dev)
+def write_linux_key(env, adapter, dev, key, create=False):
+    p = linux_info_path(env, adapter, dev)
     if os.path.isfile(p):
-        bk = os.path.join(BACKUP_DIR, "linux-" + time.strftime("%Y%m%d-%H%M%S"), adapter, dev)
+        bk = os.path.join(env.backup_dir, "linux-" + stamp(env), adapter, dev)
         os.makedirs(bk, exist_ok=True)
         shutil.copy2(p, os.path.join(bk, "info"))
         info = set_key(open(p, encoding="utf-8", errors="replace").read(), key)
@@ -286,19 +345,20 @@ def write_linux_key(adapter, dev, key, create=False):
 
 
 # =============================================================== state
-def load_state():
+def load_state(env):
     try:
-        return json.load(open(STATE_FILE))
+        with open(env.state_file) as f:
+            return json.load(f)
     except (OSError, ValueError):
         return {}
 
 
-def save_state(state):
-    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-    with open(STATE_FILE + ".new", "w") as f:
+def save_state(env, state):
+    os.makedirs(env.state_dir, mode=0o700, exist_ok=True)
+    with open(env.state_file + ".new", "w") as f:
         json.dump(state, f, indent=1, sort_keys=True)
-    os.chmod(STATE_FILE + ".new", 0o600)
-    os.replace(STATE_FILE + ".new", STATE_FILE)
+    os.chmod(env.state_file + ".new", 0o600)
+    os.replace(env.state_file + ".new", env.state_file)
 
 
 def decide(w, l, s):
@@ -313,7 +373,7 @@ def decide(w, l, s):
 
 
 # =============================================================== main
-def main():
+def parse_args(argv):
     ap = argparse.ArgumentParser(description="Two-way Bluetooth pairing sync, Windows <-> Ubuntu.")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
@@ -321,30 +381,33 @@ def main():
     ap.add_argument("--create", action="store_true")
     ap.add_argument("--no-restart", action="store_true")
     ap.add_argument("--device", help="Windows partition (auto-detected)")
-    a = ap.parse_args()
-    if os.geteuid() != 0:
-        sys.exit(f"[{TAG}] run as root: sudo bt-dualboot-sync {' '.join(sys.argv[1:])}")
+    return ap.parse_args(argv)
 
+
+def run_sync(a, env):
+    """The one synchronization engine. Every entry point (boot, shutdown, manual, status)
+    calls this with parsed args and an Env; nothing here reads the host except through env."""
+    log = env.log
     readonly = a.status or a.dry_run or a.pull_only
-    state = load_state()
+    state = load_state(env)
     pulled = 0
-    with WindowsMount(a.device, write=not readonly) as wm:
-        wkeys, cs = windows_keys(wm.hive)
-        lkeys = linux_keys()
+    with env.mount(a.device, write=not readonly) as wm:
+        wkeys, cs = windows_keys(env, wm.hive)
+        lkeys = linux_keys(env)
         pushes = []
         for adapter in sorted(set(wkeys) | set(lkeys)):
-            if adapter not in lkeys and not os.path.isdir(os.path.join(BT_DIR, adapter)):
+            if adapter not in lkeys and not os.path.isdir(os.path.join(env.bt_dir, adapter)):
                 continue
             wd, ld = wkeys.get(adapter, {}), lkeys.get(adapter, {})
             for dev in sorted(set(wd) | set(ld)):
-                sid, name = f"{adapter}/{dev}", device_name(adapter, dev)
+                sid, name = f"{adapter}/{dev}", device_name(env, adapter, dev)
                 w, l, s = wd.get(dev), ld.get(dev), state.get(sid)
                 if w and not l:
                     if a.status:
                         log(f"{name:<22} {dev}  paired in Windows only")
                     elif a.create:
                         log(f"{name:<22} {dev}  Windows only -> adding to Ubuntu")
-                        if not a.dry_run and write_linux_key(adapter, dev, w, create=True):
+                        if not a.dry_run and write_linux_key(env, adapter, dev, w, create=True):
                             state[sid] = w; pulled += 1
                     continue
                 if l and not w:
@@ -361,7 +424,7 @@ def main():
                     state[sid] = w
                 elif d == "pull":
                     log(f"{name}: Windows has the newer pairing -> updating Ubuntu")
-                    if not a.dry_run and write_linux_key(adapter, dev, w):
+                    if not a.dry_run and write_linux_key(env, adapter, dev, w):
                         state[sid] = w; pulled += 1
                 elif d == "push":
                     if a.pull_only:
@@ -369,19 +432,31 @@ def main():
                     else:
                         log(f"{name}: Ubuntu has the newer pairing -> updating Windows")
                         pushes.append((adapter, dev, l, sid))
-        if pushes and push_to_windows(wm, cs, [(ad, dv, k) for ad, dv, k, _ in pushes], a.dry_run):
+        if pushes and push_to_windows(env, wm, cs, [(ad, dv, k) for ad, dv, k, _ in pushes], a.dry_run):
             if not a.dry_run:
                 for _, _, k, sid in pushes:
                     state[sid] = k
 
     if a.status or a.dry_run:
         return 0
-    save_state(state)
-    if pulled and not a.no_restart and run(["systemctl", "is-active", "--quiet", "bluetooth"]).returncode == 0:
+    save_state(env, state)
+    if pulled and not a.no_restart and env.bluez.is_active():
         log("restarting bluetooth so Ubuntu uses the new keys")
-        run(["systemctl", "restart", "bluetooth"])
+        env.bluez.restart()
     log("sync complete")
     return 0
+
+
+
+
+def main(argv=None, env=None):
+    argv = sys.argv[1:] if argv is None else argv
+    a = parse_args(argv)
+    if env is None:  # real run: needs root and the real host
+        if os.geteuid() != 0:
+            sys.exit(f"[{TAG}] run as root: sudo bt-dualboot-sync {' '.join(argv)}")
+        env = real_env()
+    return run_sync(a, env)
 
 
 if __name__ == "__main__":
