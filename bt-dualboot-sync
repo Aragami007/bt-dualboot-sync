@@ -364,11 +364,26 @@ class WindowsMount:
                     self.partuuid = v.get("partuuid")
                     self.installation_id = volume_installation_id(v)
                     return
-        except (RuntimeError, ValueError, OSError):
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
+            pass
+
+    @staticmethod
+    def _cleanup_temp_mount(run_fn, tmp, mounted):
+        if mounted:
+            try:
+                run_fn(["umount", tmp], timeout=CLEANUP_CMD_TIMEOUT)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        try:
+            os.rmdir(tmp)
+        except OSError:
             pass
 
     def __enter__(self):
-        cands = ntfs_partitions(self.run_fn)
+        try:
+            cands = ntfs_partitions(self.run_fn)
+        except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            raise SystemExit(f"[{TAG}] Windows volume discovery failed ({exc}). Nothing changed.") from exc
         if self.device:
             cands = [c for c in cands if c[0] == self.device] or [(self.device, None)]
         for dev, mnt in cands:
@@ -390,49 +405,40 @@ class WindowsMount:
                 continue
             dirty_state = check_ntfs_dirty_state(self.run_fn, dev)
             tmp = tempfile.mkdtemp(prefix="btsync-win-")
-            try_rw = self.write and dirty_state == "clean"
-            mode = "rw" if try_rw else "ro"
             # No 'force': a hibernated / Fast-Startup / dirty volume refuses rw, which is what we want.
-            try:
-                ok = any(self.run_fn(["mount", *a, "-o", mode, dev, tmp], timeout=DEFAULT_CMD_TIMEOUT).returncode == 0
-                         for a in (["-t", "ntfs3"], ["-t", "ntfs-3g"], []))
-            except (OSError, subprocess.TimeoutExpired):
-                ok = False
-            if not ok and try_rw:  # fall back to read-only so pulling still works
-                mode = "ro"
+            modes = ("rw", "ro") if (self.write and dirty_state == "clean") else ("ro",)
+            ok = False
+            for try_mode in modes:
                 try:
-                    ok = any(self.run_fn(["mount", *a, "-o", "ro", dev, tmp], timeout=DEFAULT_CMD_TIMEOUT).returncode == 0
-                             for a in (["-t", "ntfs3"], ["-t", "ntfs-3g"], []))
+                    if any(self.run_fn(["mount", *a, "-o", try_mode, dev, tmp], timeout=DEFAULT_CMD_TIMEOUT).returncode == 0
+                           for a in (["-t", "ntfs3"], ["-t", "ntfs-3g"], [])):
+                        ok = True
+                        break
                 except (OSError, subprocess.TimeoutExpired):
-                    ok = False
-            if not ok:
-                try:
-                    os.rmdir(tmp)
-                except OSError:
                     pass
+            if not ok:
+                self._cleanup_temp_mount(self.run_fn, tmp, mounted=False)
                 continue
-            h = find_hive(tmp)
-            if h:
-                opts = mount_opts(tmp)
-                unsafe = any(o.lower() in UNSAFE_MOUNT_OPTS for o in opts)
-                self.tmp, self.hive, self.win_root = tmp, h, tmp
-                self._populate_identity(dev)
-                self.mount_options = opts
-                self.dirty_state = dirty_state
-                self.writable = "rw" in opts and "ro" not in opts and not unsafe
-                self.write_capable = dirty_state == "clean" and not unsafe
-                self.mount_evidence_verified = (
-                    dirty_state == "clean" and not unsafe and (not self.write or self.writable)
-                )
-                return self
             try:
-                self.run_fn(["umount", tmp], timeout=CLEANUP_CMD_TIMEOUT)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-            try:
-                os.rmdir(tmp)
-            except OSError:
-                pass
+                h = find_hive(tmp)
+                if h:
+                    opts = mount_opts(tmp)
+                    unsafe = any(o.lower() in UNSAFE_MOUNT_OPTS for o in opts)
+                    self.tmp, self.hive, self.win_root = tmp, h, tmp
+                    self._populate_identity(dev)
+                    self.mount_options = opts
+                    self.dirty_state = dirty_state
+                    self.writable = "rw" in opts and "ro" not in opts and not unsafe
+                    self.write_capable = dirty_state == "clean" and not unsafe
+                    self.mount_evidence_verified = (
+                        dirty_state == "clean" and not unsafe and (not self.write or self.writable)
+                    )
+                    return self
+            except BaseException:
+                self.tmp = self.hive = self.win_root = None
+                self._cleanup_temp_mount(self.run_fn, tmp, mounted=True)
+                raise
+            self._cleanup_temp_mount(self.run_fn, tmp, mounted=True)
         raise SystemExit(f"[{TAG}] No readable Windows partition found (BitLocker?). Nothing changed.")
 
     def __exit__(self, *a):
@@ -2456,6 +2462,19 @@ def run_sync(a, env):
         return EXIT_ERROR
 
 
+def _record_unavailable_boot_observation(env, state, state_meta, lkeys, cur_boot_id, outcome):
+    _reconcile_v2_candidates(state, state_meta["v2_baselines"], lkeys, {}, False)
+    devices = state.setdefault("devices", {})
+    for sid, l in _flat_keys(lkeys).items():
+        ds = devices.setdefault(sid, {"baseline": None, "pending": None})
+        ds.setdefault("baseline", None)
+        ds.setdefault("pending", None)
+        _record_pre_reconciliation(ds, None, l, False, False, False, False, False, cur_boot_id, env.now())
+    _update_session_snapshots(state, True, cur_boot_id, env.now(), lkeys, {}, False, {}, {})
+    state["last_outcome"] = outcome
+    save_state(env, state)
+
+
 def _run_sync_body(a, env, inspect_only, budget=None):
     if budget is None:
         budget = AttemptBudget(env.now, None)
@@ -2524,14 +2543,8 @@ def _run_sync_body(a, env, inspect_only, budget=None):
     if budget.exhausted():
         log("attempt budget exhausted before Windows scan; deferring synchronization")
         if not inspect_only and is_boot_run:
-            _reconcile_v2_candidates(state, state_meta["v2_baselines"], lkeys, {}, False)
-            devices = state.setdefault("devices", {})
-            for sid, l in _flat_keys(lkeys).items():
-                ds = devices.setdefault(sid, {"baseline": None, "pending": None})
-                ds.setdefault("baseline", None)
-                ds.setdefault("pending", None)
-                _record_pre_reconciliation(ds, None, l, False, False, False, False, False, cur_boot_id, env.now())
-            _update_session_snapshots(state, True, cur_boot_id, env.now(), lkeys, {}, False, {}, {})
+            _record_unavailable_boot_observation(env, state, state_meta, lkeys, cur_boot_id, "error")
+        elif not inspect_only:
             state["last_outcome"] = "error"
             save_state(env, state)
         log("exit category: error")
@@ -2544,16 +2557,7 @@ def _run_sync_body(a, env, inspect_only, budget=None):
             log(f"  candidate: {format_volume_candidate(cand)}  remedy: sudo bt-dualboot-sync --device {cand.get('device')}")
         log(f"exit category: {sel['exit_category']}")
         if not inspect_only and is_boot_run:
-            _reconcile_v2_candidates(state, state_meta["v2_baselines"], lkeys, {}, False)
-            devices = state.setdefault("devices", {})
-            for sid, l in _flat_keys(lkeys).items():
-                ds = devices.setdefault(sid, {"baseline": None, "pending": None})
-                ds.setdefault("baseline", None)
-                ds.setdefault("pending", None)
-                _record_pre_reconciliation(ds, None, l, False, False, False, False, False, cur_boot_id, env.now())
-            _update_session_snapshots(state, True, cur_boot_id, env.now(), lkeys, {}, False, {}, {})
-            state["last_outcome"] = sel["exit_category"]
-            save_state(env, state)
+            _record_unavailable_boot_observation(env, state, state_meta, lkeys, cur_boot_id, sel["exit_category"])
         elif not inspect_only:
             state["last_outcome"] = sel["exit_category"]
             save_state(env, state)
@@ -2909,18 +2913,18 @@ def _run_sync_body(a, env, inspect_only, budget=None):
         if os.path.lexists(env.backup_dir) and not os.path.islink(env.backup_dir):
             _prune_linux_backups(env.backup_dir, _collect_protected_backups(state))
         save_state(env, state)
-    except SystemExit:
+    except subprocess.TimeoutExpired as exc:
+        log(f"error: Windows access timed out ({exc})")
         if not inspect_only and is_boot_run:
-            _reconcile_v2_candidates(state, state_meta["v2_baselines"], lkeys, {}, False)
-            devices = state.setdefault("devices", {})
-            for sid, l in _flat_keys(lkeys).items():
-                ds = devices.setdefault(sid, {"baseline": None, "pending": None})
-                ds.setdefault("baseline", None)
-                ds.setdefault("pending", None)
-                _record_pre_reconciliation(ds, None, l, False, False, False, False, False, cur_boot_id, env.now())
-            _update_session_snapshots(state, True, cur_boot_id, env.now(), lkeys, {}, False, {}, {})
+            _record_unavailable_boot_observation(env, state, state_meta, lkeys, cur_boot_id, "error")
+        elif not inspect_only:
             state["last_outcome"] = "error"
             save_state(env, state)
+        log("exit category: error")
+        return EXIT_ERROR
+    except SystemExit:
+        if not inspect_only and is_boot_run:
+            _record_unavailable_boot_observation(env, state, state_meta, lkeys, cur_boot_id, "error")
         raise
 
     if settings_err:

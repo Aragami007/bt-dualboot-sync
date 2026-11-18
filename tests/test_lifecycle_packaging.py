@@ -301,6 +301,80 @@ class AttemptBudgetAndSubprocessTimeoutTests(EngineTestCase):
             self.assertGreater(tout, 0.0)
             self.assertLessEqual(tout, 10.0)
 
+    def test_windows_mount_timeout_in_ntfs_partitions_and_post_mount_cleans_up_and_records_boot_snapshot(self):
+        mod = self.tool
+        # 1) lsblk TimeoutExpired inside WindowsMount.__enter__ during --boot must record boot snapshot.
+        self.sb.ubuntu_record(NEW)
+        self.sb.baseline(OLD, boot_id="boot-prev")
+        self.sb.boot_id = "boot-lsblk-timeout"
+        self.sb.bluez_running = False
+
+        env = self.sb.env()
+        env.discover_volumes = None
+        env.mount = mod.WindowsMount
+
+        def lsblk_timeout_run(cmd, **kw):
+            if cmd[0] == "lsblk":
+                raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 10.0))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        env.run = lsblk_timeout_run
+        with self.assertRaises(SystemExit):
+            mod.main(["--boot"], env)
+
+        st = self.sb.state()
+        self.assertEqual("boot-lsblk-timeout", st["boot_id"])
+        self.assertEqual(NEW, st["session_snapshot"][SID]["boot_ubuntu_key"])
+
+        # 2) Post-mount error / TimeoutExpired inside WindowsMount.__enter__ must unmount and remove tmpdir.
+        created_tmps = []
+        umounted = []
+        lsblk_calls = [0]
+        orig_mkdtemp = tempfile.mkdtemp
+
+        def tracking_mkdtemp(**kw):
+            d = orig_mkdtemp(**kw)
+            created_tmps.append(d)
+            return d
+
+        def post_mount_timeout_run(cmd, **kw):
+            if cmd[0] == "lsblk":
+                lsblk_calls[0] += 1
+                if lsblk_calls[0] == 1:
+                    payload = '{"blockdevices": [{"name": "/dev/nvme0n1p3", "fstype": "ntfs", "uuid": "W1", "partuuid": "P1", "mountpoint": null}]}'
+                    return subprocess.CompletedProcess(cmd, 0, payload, "")
+                raise subprocess.TimeoutExpired(cmd, kw.get("timeout", 10.0))
+            if cmd[0] == "ntfsinfo":
+                return subprocess.CompletedProcess(cmd, 0, "Volume Flags: 0x0000\n", "")
+            if cmd[0] == "mount":
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[0] == "umount":
+                umounted.append(cmd[1])
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        # Case 2a: _populate_identity hits TimeoutExpired after find_hive succeeds -> handled without crashing.
+        with unittest.mock.patch.object(mod.tempfile, "mkdtemp", tracking_mkdtemp), \
+             unittest.mock.patch.object(mod, "find_hive", return_value=self.sb.hive):
+            wm = mod.WindowsMount(write=False, run_fn=post_mount_timeout_run)
+            with wm as mounted:
+                self.assertIsNone(mounted.installation_id)
+                self.assertEqual(self.sb.hive, mounted.hive)
+            self.assertEqual(created_tmps, umounted)
+            self.assertFalse(os.path.exists(created_tmps[-1]))
+
+        # Case 2b: unexpected exception after mount (e.g. find_hive raises TimeoutExpired) -> unmounts & cleans tmp.
+        created_tmps.clear()
+        umounted.clear()
+        lsblk_calls[0] = 0
+        with unittest.mock.patch.object(mod.tempfile, "mkdtemp", tracking_mkdtemp), \
+             unittest.mock.patch.object(mod, "find_hive", side_effect=subprocess.TimeoutExpired(["mount"], 10.0)):
+            wm2 = mod.WindowsMount(write=False, run_fn=post_mount_timeout_run)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                wm2.__enter__()
+            self.assertEqual(created_tmps, umounted)
+            self.assertFalse(os.path.exists(created_tmps[-1]))
+
 
 @needs_reged
 class InstallUpgradeAndUninstallEngineTests(EngineTestCase):
