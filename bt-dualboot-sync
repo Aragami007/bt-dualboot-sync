@@ -415,8 +415,8 @@ def check_hiberfil_absent(wm):
     for name in entries:
         if name.lower() == "hiberfil.sys":
             return False, (
-                "hiberfil.sys present at Windows root (conservative policy blocks writes; "
-                "file not deleted — disable hibernation/Fast Startup in Windows)"
+                "hiberfil.sys present at Windows root (conservative policy restriction blocks writes, "
+                "not proof of an active suspended session; file not deleted — disable hibernation/Fast Startup in Windows)"
             )
     return True, "hiberfil.sys absent"
 
@@ -1340,6 +1340,9 @@ def run_sync(a, env):
                 meta = volume_metadata(selected_vol, wm)
                 if meta:
                     state["installation_meta"] = meta
+            if installation_changed:
+                log(f"error: Windows installation identity changed (expected {prev_inst_id}, found {cur_inst_id}); refusing synchronization without explicit re-selection")
+                needs_attention = True
 
             clean_hive = hive_is_clean(wm.hive)
             wkeys, winvalid, wble, cs, hive_ok, fs_ok, fs_detail, export_err = windows_keys(env, wm.hive)
@@ -1450,6 +1453,10 @@ def run_sync(a, env):
                         continue
 
                     if act == "in_sync":
+                        if installation_changed:
+                            if not inspect_only:
+                                ds["outcome"] = "needs_attention"
+                            continue
                         if ble_present:
                             log(f"{name}: partially_supported (classic key in sync; BLE keys present and unsupported)")
                         if not inspect_only:
@@ -1575,6 +1582,9 @@ def run_sync(a, env):
             log(f"exit category: {cat}")
             return EXIT_ERROR if settings_err else 0
         if a.dry_run:
+            if settings_err:
+                log("exit category: error")
+                return EXIT_ERROR
             return 0
         _update_session_snapshots(state, is_boot_run, cur_boot_id, env.now(),
                                   lkeys, wkeys, win_trusted and not installation_changed, imported, pushed)

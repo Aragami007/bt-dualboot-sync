@@ -79,6 +79,7 @@ class WindowsSafetyPolicy(EngineTestCase):
         joined_log = "\n".join(self.sb.log)
         self.assertIn("hiberfil.sys", joined_log)
         self.assertIn("policy", joined_log.lower())
+        self.assertIn("not proof of an active suspended session", joined_log)
 
     def test_missing_win_root_fails_closed_and_blocks_write(self):
         self.sb.windows_hive({DEVICE: OLD})
@@ -432,17 +433,7 @@ class DiagnosticsFailuresAndBLE(EngineTestCase):
         # BLE-only on Ubuntu
         self._write_ble_info(device=dev_ble_only, link_key=None,
                              sections=("[LongTermKey]", "[IdentityResolvingKey]"))
-        # Dual-mode on Windows (classic value + subkey dict) + BLE-only on Windows
-        raw_keys = {
-            plain(ADAPTER): {
-                plain(DEVICE): bytes.fromhex(NEW),
-                plain(dev_dual_win_ble): bytes.fromhex(OLD),
-                plain(dev_win_ble_only): {"LTK": bytes(16)},
-            }
-        }
-        with open(self.sb.hive, "wb") as f:
-            f.write(make_system_hive(keys=raw_keys))
-        # Also make dev_dual_win_ble have a Windows BLE subkey via custom hive
+        # Dual-mode and BLE-only on Windows via custom hive
         from tests.hive_builder import binary
         root = Key("ROOT", children=[
             Key("Select", {"Current": dword(1)}),
@@ -531,6 +522,55 @@ class DiagnosticsFailuresAndBLE(EngineTestCase):
         self.assertIn("exit category: needs_attention", joined)
         for secret in (OLD, NEW):
             self.assertNotIn(secret, joined)
+
+    def test_changed_installation_refused_even_when_keys_match_or_no_devices_exist(self):
+        for case in ("matching_keys", "empty_devices"):
+            with self.subTest(case=case):
+                self.setUp()
+                self.sb.clock = 1_700_000_000
+                self.sb.boot_id = "boot-1"
+                if case == "matching_keys":
+                    self.sb.windows_hive({DEVICE: OLD})
+                    self.sb.ubuntu_record(OLD)
+                else:
+                    self.sb.windows_hive({})
+                self.sb.volumes = [
+                    {"device": "/dev/nvme0n1p3", "fstype": "ntfs", "uuid": "WIN-UUID-1", "partuuid": "P-1"},
+                ]
+                self.assertEqual(0, self.sb.sync("--no-restart"))
+                self.assertEqual(1_700_000_000, self.sb.state()["last_successful_sync_at"])
+
+                # Foreign installation appears in boot-2, even with matching keys or empty stores
+                self.sb.boot_id = "boot-2"
+                self.sb.clock = 1_700_000_500
+                self.sb.volumes = [
+                    {"device": "/dev/sdb3", "fstype": "ntfs", "uuid": "WIN-UUID-2", "partuuid": "P-2"},
+                ]
+                self.sb.mounts.clear()
+                self.sb.log.clear()
+
+                rc = self.sb.sync("--no-restart")
+
+                self.assertEqual(self.tool.EXIT_NEEDS_ATTENTION, rc)
+                self.assertTrue(all(not w for _, w in self.sb.mounts))
+                st = self.sb.state()
+                self.assertEqual("uuid:WIN-UUID-1", st["installation_id"])
+                self.assertEqual("needs_attention", st["last_outcome"])
+                self.assertEqual(1_700_000_000, st["last_successful_sync_at"])
+                self.assertIn("changed", "\n".join(self.sb.log).lower())
+
+    def test_dry_run_with_corrupt_settings_returns_exit_error(self):
+        os.makedirs(self.sb.state_dir, mode=0o700, exist_ok=True)
+        with open(os.path.join(self.sb.state_dir, "settings.json"), "w") as f:
+            f.write("{corrupt")
+        self.sb.windows_hive({DEVICE: OLD})
+        self.sb.ubuntu_record(OLD)
+
+        rc = self.sb.sync("--dry-run")
+
+        self.assertEqual(self.tool.EXIT_ERROR, rc)
+        self.assertTrue(all(not w for _, w in self.sb.mounts))
+
 
 
 
