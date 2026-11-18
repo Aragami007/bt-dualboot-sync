@@ -378,18 +378,81 @@ class VerifyNtfsPatchScriptTests(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
 
-        base = {"ino": 42, "mode": 0o100640, "uid": 0, "gid": 0, "size": 8192, "nlink": 1,
-                "xattrs": {"system.ntfs_acl": b"\x01\x02"}, "secaudit": "ACL OK", "mtime_ns": 100}
+        mft = {
+            "inode": 64,
+            "mft_seq": 1,
+            "nlink": 1,
+            "file_attributes": "ARCHIVE (0x00000020)",
+            "security_id": "256",
+            "security_descriptor": None,
+            "data_size": 12288,
+        }
+        base = {"ino": 42, "mode": 0o100640, "uid": 0, "gid": 0, "size": 12288, "nlink": 1,
+                "xattrs": {"system.ntfs_acl": b"\x01\x02"}, "secaudit": "Posix descriptor: mode 0640",
+                "mft_record": mft, "mtime_ns": 100}
         same_except_time = dict(base, mtime_ns=999999)
         mod.assert_identity_preserved(base, same_except_time)
 
-        for field, bad_val in [("ino", 43), ("mode", 0o100644), ("size", 8193),
-                               ("xattrs", {"system.ntfs_acl": b"\x01\x03"}), ("secaudit", "CHANGED")]:
+        # Missing security evidence (None == None) must fail closed when require_security=True
+        for missing_field in ("secaudit", "mft_record"):
+            with self.subTest(missing=missing_field):
+                no_sec_before = dict(base, **{missing_field: None})
+                no_sec_after = dict(base, **{missing_field: None})
+                with self.assertRaises(RuntimeError):
+                    mod.assert_identity_preserved(no_sec_before, no_sec_after)
+
+        for field, bad_val in [("ino", 43), ("mode", 0o100644), ("size", 12289),
+                               ("xattrs", {"system.ntfs_acl": b"\x01\x03"}),
+                               ("secaudit", "CHANGED"),
+                               ("mft_record", dict(mft, security_id="999"))]:
             with self.subTest(field=field):
                 bad = dict(base)
                 bad[field] = bad_val
                 with self.assertRaises(RuntimeError):
                     mod.assert_identity_preserved(base, bad)
+
+    def test_secaudit_and_ntfsinfo_parsers_fail_closed_on_errors(self):
+        import importlib.util, subprocess
+        spec = importlib.util.spec_from_file_location("verify_ntfs_patch", self.SCRIPT_PATH)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # ntfssecaudit exits 0 even when it prints "Command failed" + "This is only possible as root"
+        fake_fail = subprocess.CompletedProcess(
+            ["ntfssecaudit", "-v", "img", "/SYSTEM"],
+            0,
+            "ntfssecaudit 1.5.0 : NTFS security data auditing\nCommand failed\n",
+            "This is only possible as root\n",
+        )
+        with self.assertRaises(RuntimeError):
+            mod.validate_secaudit_result(fake_fail)
+
+        with self.assertRaises(RuntimeError):
+            mod.parse_ntfsinfo_record("Dumping Inode 64 (0x40)\nEnd of inode reached\n")
+
+    def test_mount_ntfs_never_falls_back_to_bare_rw_without_acl_or_permissions(self):
+        import importlib.util, subprocess
+        spec = importlib.util.spec_from_file_location("verify_ntfs_patch", self.SCRIPT_PATH)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        calls = []
+        orig_run = mod._run
+        try:
+            def fake_run(cmd, check=True):
+                calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 1, "", "mount failed")
+            mod._run = fake_run
+            with self.assertRaises(RuntimeError):
+                mod._mount_ntfs("/tmp/fake.img", "/tmp/mnt", "auto")
+        finally:
+            mod._run = orig_run
+
+        self.assertEqual(len(calls), 2)
+        for cmd in calls:
+            opts = cmd[cmd.index("-o") + 1]
+            self.assertTrue("acl" in opts or "permissions" in opts, f"unsafe mount opts: {opts}")
+            self.assertNotIn("force", opts)
 
 
 if __name__ == "__main__":

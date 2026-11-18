@@ -623,17 +623,22 @@ def _changed_spans(payload_offset, old_bytes, new_bytes):
         yield payload_offset + start, new_bytes[start:i]
 
 
+def _read_all_fd(fd):
+    os.lseek(fd, 0, os.SEEK_SET)
+    chunks = []
+    while True:
+        b = os.read(fd, 65536)
+        if not b:
+            break
+        chunks.append(b)
+    return b"".join(chunks)
+
+
 def apply_in_place_patch(hive_path, result):
     """Apply validated byte patches strictly in place (O_RDWR + seek + write + fsync + readback)."""
     fd = os.open(hive_path, os.O_RDWR)
     try:
-        chunks = []
-        while True:
-            b = os.read(fd, 65536)
-            if not b:
-                break
-            chunks.append(b)
-        current = b"".join(chunks)
+        current = _read_all_fd(fd)
         if len(current) != result.hive_size or hashlib.sha256(current).hexdigest() != result.hive_sha256:
             raise PatchError("hive changed before in-place patch commit")
         if untouched_fingerprint(current, result.descriptors) != result.untouched_sha256:
@@ -660,14 +665,7 @@ def apply_in_place_patch(hive_path, result):
             if readback != d.new_bytes:
                 raise PatchError(f"readback mismatch at 0x{d.payload_offset:x}")
 
-        os.lseek(fd, 0, os.SEEK_SET)
-        after_chunks = []
-        while True:
-            b = os.read(fd, 65536)
-            if not b:
-                break
-            after_chunks.append(b)
-        after_bytes = b"".join(after_chunks)
+        after_bytes = _read_all_fd(fd)
         if len(after_bytes) != result.hive_size:
             raise PatchError("hive size changed after in-place write")
         if untouched_fingerprint(after_bytes, result.descriptors) != result.untouched_sha256:

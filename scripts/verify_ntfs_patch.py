@@ -2,6 +2,7 @@
 """Controlled disposable NTFS image exercise for in-place Windows hive patching."""
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import win_patch  # noqa: E402
 
 TARGET_1 = ("00:11:22:33:44:55", "aa:bb:cc:dd:ee:ff", bytes(range(0x10, 0x20)))
 TARGET_2 = ("66:77:88:99:aa:bb", "11:22:33:44:55:66", bytes(range(0x30, 0x40)))
+UNSAFE_MOUNT_OPTS = frozenset({"force", "remove_hiberfile", "norecover"})
 
 
 def build_disposable_hive_bytes():
@@ -93,17 +95,82 @@ def _read_xattrs(path):
     return out
 
 
-def _read_secaudit(path):
-    if not shutil.which("ntfssecaudit"):
-        return None
-    res = _run(["ntfssecaudit", "-v", path], check=False)
-    if res.returncode != 0:
-        return None
-    return res.stdout.strip()
+def validate_secaudit_result(res):
+    """Fail closed when ntfssecaudit fails (including rc==0 'Command failed' cases)."""
+    combined = f"{res.stdout or ''}\n{res.stderr or ''}".lower()
+    if res.returncode != 0 or "command failed" in combined or "only possible as root" in combined:
+        raise RuntimeError(f"ntfssecaudit failed (rc={res.returncode}): {(res.stderr or res.stdout or '').strip()}")
+    lines = [
+        ln.strip()
+        for ln in (res.stdout or "").splitlines()
+        if ln.strip()
+        and not ln.strip().startswith("ntfssecaudit ")
+        and ln.strip() != "No errors were found"
+    ]
+    if not lines:
+        raise RuntimeError("ntfssecaudit produced no security descriptor output")
+    return "\n".join(lines)
 
 
-def capture_file_identity(path, check_secaudit=True):
-    """Capture inode, mode, ownership, size, link count, xattrs, and optional ntfssecaudit output."""
+def _run_secaudit(args):
+    return validate_secaudit_result(_run(["ntfssecaudit", *args], check=False))
+
+
+def parse_ntfsinfo_record(text):
+    """Parse `ntfsinfo -t -F <path> <image>` MFT identity and NTFS security metadata."""
+    inode_m = re.search(r"^Dumping Inode (\d+)\b", text, re.M)
+    seq_m = re.search(r"^MFT Record Seq\. Numb\.:\s*(\d+)\b", text, re.M)
+    nlink_m = re.search(r"^Number of Hard Links:\s*(\d+)\b", text, re.M)
+    if not (inode_m and seq_m and nlink_m):
+        raise RuntimeError("ntfsinfo record missing MFT inode/sequence/link-count fields")
+
+    std_sec = re.search(
+        r"Dumping attribute \$STANDARD_INFORMATION \(0x10\).*?(?=^Dumping attribute |^End of inode reached|\Z)",
+        text, re.S | re.M,
+    )
+    if not std_sec:
+        raise RuntimeError("ntfsinfo record missing $STANDARD_INFORMATION")
+    attr_m = re.search(r"File attributes:\s*(.+)$", std_sec.group(0), re.M)
+    sec_id_m = re.search(r"Security ID:\s*(.+)$", std_sec.group(0), re.M)
+
+    sd_sec = re.search(
+        r"Dumping attribute \$SECURITY_DESCRIPTOR \(0x50\).*?(?=^Dumping attribute |^End of inode reached|\Z)",
+        text, re.S | re.M,
+    )
+    sd_text = "\n".join(ln.rstrip() for ln in sd_sec.group(0).splitlines()).strip() if sd_sec else None
+    sec_id = sec_id_m.group(1).strip() if sec_id_m else None
+    if sec_id is None and sd_text is None:
+        raise RuntimeError("ntfsinfo record missing both Security ID and $SECURITY_DESCRIPTOR")
+
+    data_sec = re.search(
+        r"Dumping attribute \$DATA \(0x80\).*?(?=^Dumping attribute |^End of inode reached|\Z)",
+        text, re.S | re.M,
+    )
+    data_size_m = re.search(r"Data size:\s*(\d+)\b", data_sec.group(0), re.M) if data_sec else None
+    if not data_size_m:
+        raise RuntimeError("ntfsinfo record missing $DATA Data size")
+
+    return {
+        "inode": int(inode_m.group(1)),
+        "mft_seq": int(seq_m.group(1)),
+        "nlink": int(nlink_m.group(1)),
+        "file_attributes": attr_m.group(1).strip() if attr_m else None,
+        "security_id": sec_id,
+        "security_descriptor": sd_text,
+        "data_size": int(data_size_m.group(1)),
+    }
+
+
+def capture_unmounted_ntfs_record(img, ntfs_rel_path, require_secaudit=True):
+    """Capture MFT identity & on-disk security descriptor from an unmounted NTFS image."""
+    info_res = _run(["ntfsinfo", "-t", "-F", ntfs_rel_path, img])
+    mft_record = parse_ntfsinfo_record(info_res.stdout)
+    secaudit = _run_secaudit(["-v", img, ntfs_rel_path]) if require_secaudit else None
+    return mft_record, secaudit
+
+
+def capture_file_identity(path, mft_record=None, secaudit=None):
+    """Capture mounted stat/xattr identity alongside unmounted MFT and ntfssecaudit evidence."""
     st = os.stat(path)
     return {
         "ino": st.st_ino,
@@ -114,17 +181,25 @@ def capture_file_identity(path, check_secaudit=True):
         "nlink": st.st_nlink,
         "mtime_ns": st.st_mtime_ns,
         "xattrs": _read_xattrs(path),
-        "secaudit": _read_secaudit(path) if check_secaudit else None,
+        "mft_record": mft_record,
+        "secaudit": secaudit,
     }
 
 
-def assert_identity_preserved(before, after):
+def assert_identity_preserved(before, after, require_security=True):
     """Verify file identity, mode, ownership, size, xattrs, and security descriptor (ignoring timestamps)."""
-    for field in ("ino", "mode", "uid", "gid", "size", "nlink", "xattrs", "secaudit"):
+    for field in ("ino", "mode", "uid", "gid", "size", "nlink", "xattrs"):
         if before.get(field) != after.get(field):
             raise RuntimeError(
                 f"file {field} changed across in-place patch: before={before.get(field)!r} after={after.get(field)!r}"
             )
+    if require_security:
+        for field in ("secaudit", "mft_record"):
+            bval, aval = before.get(field), after.get(field)
+            if not bval or not aval:
+                raise RuntimeError(f"missing required NTFS security/MFT evidence for {field!r} (fail-closed)")
+            if bval != aval:
+                raise RuntimeError(f"NTFS {field} changed across in-place patch:\nbefore={bval!r}\nafter={aval!r}")
 
 
 def _export_hive(hive_path, out_reg):
@@ -149,12 +224,17 @@ def _verify_patched_hive_contents(hive_path, before_export, rehearsal, tmpdir):
 
 
 def run_self_test():
-    """Unprivileged validation: mkfs.ntfs + ntfsinfo on sparse image, plus full local in-place patch check."""
-    for tool in ("reged", "mkfs.ntfs", "ntfsinfo"):
+    """Unprivileged validation: mkfs.ntfs + ntfscp + ntfsinfo MFT/SD check, plus local in-place patch."""
+    for tool in ("reged", "mkfs.ntfs", "ntfsinfo", "ntfscp"):
         if not shutil.which(tool):
             raise RuntimeError(f"required tool not found in PATH: {tool}")
 
     with tempfile.TemporaryDirectory(prefix="btsync-ntfs-selftest-") as td:
+        hive_path = os.path.join(td, "SYSTEM")
+        with open(hive_path, "wb") as f:
+            f.write(build_disposable_hive_bytes())
+        os.chmod(hive_path, 0o640)
+
         img = os.path.join(td, "disposable-ntfs.img")
         with open(img, "wb") as f:
             f.truncate(16 * 1024 * 1024)
@@ -162,45 +242,49 @@ def run_self_test():
         info = _run(["ntfsinfo", "-m", img]).stdout
         if "Volume Flags:" not in info:
             raise RuntimeError("ntfsinfo -m did not report Volume Flags on disposable NTFS image")
-        if shutil.which("ntfssecaudit"):
-            _run(["ntfssecaudit", "-a", img])
+        _run(["ntfscp", img, hive_path, "/SYSTEM"])
+        mft_rec, _ = capture_unmounted_ntfs_record(img, "/SYSTEM", require_secaudit=False)
 
-        hive_path = os.path.join(td, "SYSTEM")
-        with open(hive_path, "wb") as f:
-            f.write(build_disposable_hive_bytes())
-        os.chmod(hive_path, 0o640)
-
-        before_id = capture_file_identity(hive_path, check_secaudit=False)
+        before_id = capture_file_identity(hive_path, mft_record=mft_rec)
         before_export = _export_hive(hive_path, os.path.join(td, "before.reg"))
         rehearsal = win_patch.rehearse_patch(hive_path, [TARGET_1, TARGET_2])
         win_patch.apply_in_place_patch(hive_path, rehearsal)
-        after_id = capture_file_identity(hive_path, check_secaudit=False)
-        assert_identity_preserved(before_id, after_id)
+        after_id = capture_file_identity(hive_path, mft_record=mft_rec)
+        assert_identity_preserved(before_id, after_id, require_security=False)
         _verify_patched_hive_contents(hive_path, before_export, rehearsal, td)
 
         print(
-            f"PASS [self-test] mkfs.ntfs/ntfsinfo clean; in-place patch verified "
+            f"PASS [self-test] mkfs.ntfs/ntfscp/ntfsinfo MFT(inode={mft_rec['inode']}) clean; in-place patch verified "
             f"(inode={after_id['ino']}, mode={oct(after_id['mode'])}, size={after_id['size']}, "
             f"changed_bytes={rehearsal.changed_byte_count}, untouched_sha256={rehearsal.untouched_sha256[:16]}...). "
-            "Note: real loop-mount NTFS verification requires root."
+            "Note: real loop-mount NTFS and ntfssecaudit verification requires root."
         )
 
 
+def _proc_mount_opts(mnt):
+    real_mnt = os.path.realpath(mnt)
+    with open("/proc/mounts", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            fields = line.split()
+            if len(fields) > 3 and fields[1].replace("\\040", " ") == real_mnt:
+                return fields[2], fields[3].split(",")
+    return None, []
+
+
 def _mount_ntfs(img, mnt, driver):
-    if driver == "auto":
-        candidates = ["ntfs3", "ntfs-3g"]
-    else:
-        candidates = [driver]
+    candidates = ["ntfs3", "ntfs-3g"] if driver == "auto" else [driver]
     last_err = ""
     for drv in candidates:
         opts = "loop,rw,permissions" if drv == "ntfs-3g" else "loop,rw,acl"
         res = _run(["mount", "-t", drv, "-o", opts, img, mnt], check=False)
         if res.returncode == 0:
+            _fstype, active_opts = _proc_mount_opts(mnt)
+            bad = [o for o in active_opts if o.lower() in UNSAFE_MOUNT_OPTS]
+            if "rw" not in active_opts or "ro" in active_opts or bad:
+                _run(["umount", mnt], check=False)
+                raise RuntimeError(f"unsafe or non-rw mount options for {drv}: {active_opts}")
             return drv
-        res2 = _run(["mount", "-t", drv, "-o", "loop,rw", img, mnt], check=False)
-        if res2.returncode == 0:
-            return drv
-        last_err = res2.stderr.strip() or res.stderr.strip()
+        last_err = res.stderr.strip() or res.stdout.strip()
     raise RuntimeError(f"failed to loop-mount disposable NTFS image with {candidates}: {last_err}")
 
 
@@ -211,7 +295,7 @@ def run_ntfs_loop_exercise(image_size_mb=32, driver="auto", keep_artifacts=False
             "root privileges are required to loop-mount a disposable NTFS image "
             "(run with sudo, or pass --self-test for unprivileged validation)."
         )
-    for tool in ("reged", "mkfs.ntfs", "ntfsinfo", "mount", "umount"):
+    for tool in ("reged", "mkfs.ntfs", "ntfsinfo", "ntfssecaudit", "mount", "umount"):
         if not shutil.which(tool):
             raise RuntimeError(f"required tool not found in PATH: {tool}")
 
@@ -228,6 +312,7 @@ def run_ntfs_loop_exercise(image_size_mb=32, driver="auto", keep_artifacts=False
         used_drv = _mount_ntfs(img, mnt, driver)
         mounted = True
         rel_hive = os.path.join("Windows", "System32", "config", "SYSTEM")
+        ntfs_rel = "/" + rel_hive.replace(os.sep, "/")
         hive_path = os.path.join(mnt, rel_hive)
         os.makedirs(os.path.dirname(hive_path), exist_ok=True)
         with open(hive_path, "wb") as f:
@@ -237,12 +322,12 @@ def run_ntfs_loop_exercise(image_size_mb=32, driver="auto", keep_artifacts=False
         _run(["umount", mnt])
         mounted = False
 
-        if shutil.which("ntfssecaudit"):
-            _run(["ntfssecaudit", img, "0640", "/" + rel_hive.replace(os.sep, "/")], check=False)
+        _run_secaudit([img, "0640", ntfs_rel])
+        before_mft, before_secaudit = capture_unmounted_ntfs_record(img, ntfs_rel, require_secaudit=True)
 
         used_drv = _mount_ntfs(img, mnt, used_drv)
         mounted = True
-        before_id = capture_file_identity(hive_path, check_secaudit=True)
+        before_id = capture_file_identity(hive_path, mft_record=before_mft, secaudit=before_secaudit)
         before_export = _export_hive(hive_path, os.path.join(td, "before.reg"))
 
         rehearsal = win_patch.rehearse_patch(hive_path, [TARGET_1, TARGET_2])
@@ -254,16 +339,17 @@ def run_ntfs_loop_exercise(image_size_mb=32, driver="auto", keep_artifacts=False
         dirty = _run(["ntfsinfo", "-m", img]).stdout
         if "DIRTY" in dirty.upper():
             raise RuntimeError("NTFS volume became dirty after unmount")
+        after_mft, after_secaudit = capture_unmounted_ntfs_record(img, ntfs_rel, require_secaudit=True)
 
         _mount_ntfs(img, mnt, used_drv)
         mounted = True
-        after_id = capture_file_identity(hive_path, check_secaudit=True)
-        assert_identity_preserved(before_id, after_id)
+        after_id = capture_file_identity(hive_path, mft_record=after_mft, secaudit=after_secaudit)
+        assert_identity_preserved(before_id, after_id, require_security=True)
         _verify_patched_hive_contents(hive_path, before_export, rehearsal, td)
 
         print(
-            f"PASS [ntfs-loop driver={used_drv}] inode={after_id['ino']}, mode={oct(after_id['mode'])}, "
-            f"size={after_id['size']}, xattrs={sorted(after_id['xattrs'])}, "
+            f"PASS [ntfs-loop driver={used_drv}] inode={after_id['ino']} (mft={after_mft['inode']}), "
+            f"mode={oct(after_id['mode'])}, size={after_id['size']}, xattrs={sorted(after_id['xattrs'])}, "
             f"changed_bytes={rehearsal.changed_byte_count}, untouched_sha256={rehearsal.untouched_sha256[:16]}..."
         )
     finally:
