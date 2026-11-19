@@ -1,0 +1,15 @@
+[Unit]
+Description=Automatic Bluetooth pairing export watcher for bt-dualboot-sync
+After=local-fs.target bt-dualboot-sync.service bluetooth.service
+Wants=bluetooth.service
+PartOf=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/bt-dualboot-sync --watch-pairing
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target bluetooth.service

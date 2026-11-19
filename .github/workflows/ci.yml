@@ -1,0 +1,43 @@
+name: CI
+
+# Unprivileged, synthetic-only checks. No step uses sudo, mounts a disk, or talks to Bluetooth;
+# tests build their own throwaway Windows hives and Ubuntu pairing records. Passing CI says
+# nothing about real-hardware compatibility.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Refuse to run privileged
+        run: test "$(id -u)" -ne 0
+
+      - name: Syntax checks
+        run: |
+          python3 -c "import ast; ast.parse(open('bt-dualboot-sync').read(), 'bt-dualboot-sync')"
+          bash -n install.sh
+          bash -n uninstall.sh
+
+      # chntpw provides `reged`, the real registry editor the synthetic hives are verified with.
+      # Download and unpack it into a private directory instead of installing it system-wide.
+      - name: Fetch reged (chntpw) without root
+        run: |
+          d="$RUNNER_TEMP/chntpw"
+          mkdir -p "$d/state/lists/partial" "$d/cache/archives/partial" "$d/root"
+          apt="apt-get -o Dir::State=$d/state -o Dir::Cache=$d/cache -o Dir::State::status=/var/lib/dpkg/status"
+          $apt update
+          (cd "$d" && $apt download chntpw && dpkg-deb -x chntpw_*.deb root)
+          echo "$d/root/usr/sbin" >> "$GITHUB_PATH"
+
+      - name: Synthetic tests
+        run: |
+          reged -h 2>&1 | head -1
+          python3 -W ignore::ResourceWarning -m unittest discover -s tests -t . -v
