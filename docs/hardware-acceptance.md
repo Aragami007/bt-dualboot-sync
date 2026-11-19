@@ -3,7 +3,7 @@
 This document provides the step-by-step execution procedure and recording template for the root disposable NTFS loop-mount gate (**Gate A**) and the real dual-boot hardware switching matrix (**Gate B**, Issue #14 AC1–AC4).
 
 > [!IMPORTANT]
-> Until all `[PENDING USER EXECUTION]` items in this document are completed and signed off on the target dual-boot machine, `bt-dualboot-sync` v4 claims validation **only** for the unprivileged synthetic suite (`193` tests) and isolated target-laptop sandbox measurements recorded in [`docs/acceptance-report.md`](acceptance-report.md). Report any failure directly rather than weakening safety gates.
+> Gate A (root disposable NTFS loop-mount verification on `ntfs3` and `ntfs-3g`) **passed** on `Katana-15-B13VFK` (2026-11-19). However, until all `[PENDING USER EXECUTION]` items in Gate B (Sections 1, 3, 4, 5, and 6) are completed and signed off on the target dual-boot machine, `bt-dualboot-sync` v4 claims validation **only** for the unprivileged synthetic suite (`193` tests), isolated target-laptop sandbox measurements recorded in [`docs/acceptance-report.md`](acceptance-report.md), and Gate A disposable NTFS loop-mount verification. Report any failure directly rather than weakening safety gates.
 
 ---
 
@@ -78,8 +78,8 @@ What each run does on a disposable 32 MiB sparse NTFS image (`tempfile.Temporary
 
 | Driver | Command | Exit Code | Security Descriptor / Inode / `untouched_sha256` Unchanged? | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **`ntfs3` (kernel)** | `sudo python3 scripts/verify_ntfs_patch.py --driver ntfs3` | `[PENDING USER EXECUTION]` | `[PENDING USER EXECUTION]` | `[PENDING USER EXECUTION]` |
-| **`ntfs-3g` (FUSE)** | `sudo python3 scripts/verify_ntfs_patch.py --driver ntfs-3g` | `[PENDING USER EXECUTION]` | `[PENDING USER EXECUTION]` | `[PENDING USER EXECUTION]` |
+| **`ntfs3` (kernel)** | `sudo python3 scripts/verify_ntfs_patch.py --driver ntfs3` | `0` (**PASS**) | Yes (`inode=30 (mft=30)`, `mode=0o100640`, `size=12288`, `xattrs=['$LXGID', '$LXMOD', '$LXUID']`, `changed_bytes=32`, `untouched_sha256=7bfe02d608457cdb...`) | Verified on `Katana-15-B13VFK` (2026-11-19): `PASS [ntfs-loop driver=ntfs3] inode=30 (mft=30), mode=0o100640, size=12288, xattrs=['$LXGID', '$LXMOD', '$LXUID'], changed_bytes=32, untouched_sha256=7bfe02d608457cdb...` |
+| **`ntfs-3g` (FUSE)** | `sudo python3 scripts/verify_ntfs_patch.py --driver ntfs-3g` | `0` (**PASS**) | Yes (`inode=67 (mft=67)`, `mode=0o100640`, `size=12288`, `xattrs=[]`, `changed_bytes=32`, `untouched_sha256=7bfe02d608457cdb...`) | Verified on `Katana-15-B13VFK` (2026-11-19): `PASS [ntfs-loop driver=ntfs-3g] inode=67 (mft=67), mode=0o100640, size=12288, xattrs=[], changed_bytes=32, untouched_sha256=7bfe02d608457cdb...` |
 
 > [!WARNING]
 > **Gate A Fallback Rule:** If either driver fails `verify_ntfs_patch.py` (unexpected security-descriptor change, inode replacement, or corrupted read-back), do **not** enable Windows writes with that driver. Lock the installation to pull-only mode (`sudo bt-dualboot-sync --set-pull-only`) and record the failure above.
@@ -193,7 +193,7 @@ Hardware validation must cover at least **two distinct Bluetooth audio devices**
 
 Only mark hardware validation complete when every item below is checked on the target machine:
 
-- [ ] Gate A passed (`sudo python3 scripts/verify_ntfs_patch.py --driver ntfs3` and `--driver ntfs-3g` both exited `0` with unchanged NTFS security descriptors and file identity).
+- [x] Gate A passed (`sudo python3 scripts/verify_ntfs_patch.py --driver ntfs3` and `--driver ntfs-3g` both exited `0` with unchanged NTFS security descriptors and file identity — verified on `Katana-15-B13VFK`, 2026-11-19).
 - [ ] All 10 `Windows -> Ubuntu -> Windows` cycles completed without re-pairing and with verified audio playback after every switch.
 - [ ] Re-pair in Windows -> switch to Ubuntu verified with audio playback for at least 2 devices.
 - [ ] Re-pair in Ubuntu -> immediate pairing-trigger export -> switch to Windows verified with audio playback for at least 2 devices.

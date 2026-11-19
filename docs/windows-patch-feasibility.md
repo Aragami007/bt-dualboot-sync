@@ -7,7 +7,7 @@ This document records the local tooling/driver versions, synthetic hive rehearsa
 - **In-place Windows writer in `bt-dualboot-sync`:** **wired via `win_patch.py` and gated on Ticket #5 safety checks** (`installation_identity`, `mount_safety`, `hive_clean`, `control_set`, `fast_startup_disabled`, `hiberfil_absent`).
 - Before modifying a live hive, `push_to_windows` rehearses on a copy (`win_patch.rehearse_patch`), revalidates source keys, safety policy, and live hive identity, creates a private (`0o700`/`0o600`) verified backup, persists a durable `write_intent`, applies only changed bytes in place (`win_patch.apply_in_place_patch`), verifies full `reged -x` read-back and clean header, and durably commits baseline/intent state.
 - **Non-atomic power-loss & Windows-boot-before-recovery limitation:** In-place byte patching is **not atomic under power loss**. If power fails mid-write and **Windows boots before Ubuntu can run recovery**, Windows may observe an incomplete key. On a later Ubuntu run, `recover_write_intent` revalidates Ticket #5 safety gates, `installation_id`, hive identity, structural offsets, `untouched_sha256`, and source authorization before repairing a recorded old/new byte mixture, refuses recovery (`needs_attention`, no write) on unknown bytes or intervening Windows changes, and **never** automatically restores whole-hive backups.
-- Root disposable NTFS loop-mount verification (`sudo python3 scripts/verify_ntfs_patch.py --driver ntfs3` / `ntfs-3g`) and real hardware dual-boot acceptance remain required on the target root/hardware host.
+- Root disposable NTFS loop-mount verification (Gate A: `sudo python3 scripts/verify_ntfs_patch.py --driver ntfs3` and `ntfs-3g`) **passed** on `Katana-15-B13VFK` (2026-11-19); real hardware dual-boot acceptance (Gate B, #14) remains **PENDING USER EXECUTION** on the target hardware host.
 
 ## Measured Local Tooling and Driver Versions
 
@@ -38,13 +38,13 @@ All unprivileged checks below ran against synthetic `regf` hives built by `tests
    - Verified `win_patch.apply_in_place_patch` (`O_RDWR` + `lseek` + `write` + `fsync` + read-back) on a local synthetic hive with `0o640` permissions and unrelated registry keys: inode, mode, size, `untouched_sha256`, and unrelated registry contents remained unchanged while targeted keys read back the new values via `reged -x`.
    - Verified `scripts/verify_ntfs_patch.py` fails closed with exit code `1` when invoked in real loop-mount mode without root privileges.
 
-## Pending Gate Requiring Root / Hardware Environment
+## Root & Hardware Gates
 
-- **Root disposable NTFS loop-mount verification (not yet executed on this host because passwordless `sudo` / root is unavailable in this environment):**
-  - Run as root before enabling live Windows writes in ticket #8:
-    ```bash
-    sudo python3 scripts/verify_ntfs_patch.py --driver ntfs3
-    sudo python3 scripts/verify_ntfs_patch.py --driver ntfs-3g
-    ```
-  - This exercises `mount -o loop` -> place synthetic hive with `0o640` / NTFS security descriptor -> `stat` + `os.listxattr`/`os.getxattr` + `ntfssecaudit -v` + full `reged -x` -> in-place patch (`O_RDWR` + `lseek` + `write` + `fsync`) -> `umount` + `ntfsinfo -m` clean check -> remount -> verify unchanged inode, mode/uid/gid/xattrs/security descriptor, unrelated registry values, `untouched_sha256`, and `reged -x` read-back (allowing normal filesystem timestamps to update).
-- **Hardware dual-boot acceptance (parent #2 / ticket #8):** real Windows -> Ubuntu -> Windows switching tests remain pending until after ticket #8.
+- **Gate A — Root disposable NTFS loop-mount verification: PASS (`Katana-15-B13VFK`, 2026-11-19):**
+  - Executed as root on the target host for both Linux NTFS drivers:
+    - `sudo python3 scripts/verify_ntfs_patch.py --driver ntfs3`:
+      `PASS [ntfs-loop driver=ntfs3] inode=30 (mft=30), mode=0o100640, size=12288, xattrs=['$LXGID', '$LXMOD', '$LXUID'], changed_bytes=32, untouched_sha256=7bfe02d608457cdb...`
+    - `sudo python3 scripts/verify_ntfs_patch.py --driver ntfs-3g`:
+      `PASS [ntfs-loop driver=ntfs-3g] inode=67 (mft=67), mode=0o100640, size=12288, xattrs=[], changed_bytes=32, untouched_sha256=7bfe02d608457cdb...`
+  - This exercised `mount -o loop` -> place synthetic hive with `0o640` / NTFS security descriptor -> `stat` + `os.listxattr`/`os.getxattr` + `ntfssecaudit -v` + full `reged -x` -> in-place patch (`O_RDWR` + `lseek` + `write` + `fsync`) -> `umount` + `ntfsinfo -m` clean check -> remount -> verified unchanged inode, mode/uid/gid/xattrs/security descriptor, unrelated registry values, `untouched_sha256`, and `reged -x` read-back.
+- **Gate B — Hardware dual-boot acceptance (parent #2 / #14): PENDING USER EXECUTION:** real `Windows -> Ubuntu -> Windows` switching cycles (10+ cycles, re-pair in each OS, CMF Buds check, audio playback) remain pending user execution.

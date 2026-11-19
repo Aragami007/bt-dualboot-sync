@@ -3,7 +3,7 @@
 This document records the unprivileged synthetic verification results, integrated handoff checks, target-laptop resource and latency measurements, and the remaining privileged and manual hardware gates for `bt-dualboot-sync`.
 
 > [!IMPORTANT]
-> Passing synthetic CI and isolated sandbox measurements is **not** proof of real dual-boot hardware compatibility. Real NTFS loop-mount verification (`sudo`) and manual dual-boot hardware switching cycles (#14) remain separate gates before claiming validated hardware support.
+> Passing synthetic CI, isolated sandbox measurements, and Gate A (disposable NTFS loop-mount verification) is **not** proof of real dual-boot hardware compatibility. Manual dual-boot hardware switching cycles (Gate B, #14) remain **PENDING USER EXECUTION** before claiming validated hardware support.
 
 ---
 
@@ -56,21 +56,21 @@ Measured on the target laptop against an isolated temporary sandbox (`--bt-dir` 
 
 ---
 
-## 3. Pending Privileged & Manual Gates
+## 3. Privileged & Manual Gates
 
-The following gates cannot be satisfied in unprivileged CI or an isolated sandbox and remain **pending** prior to claiming hardware validation:
+Gate A (disposable root NTFS loop-mount verification) has **passed** on the target host; Gate B (manual dual-boot hardware acceptance) remains **PENDING USER EXECUTION** prior to claiming hardware validation:
 
 ### Gate A: Root Disposable NTFS Loop-Mount Verification
-- **Status:** Pending root execution on target host (`scripts/verify_ntfs_patch.py` requires root for `mount -o loop` and `ntfssecaudit`; unprivileged `--self-test` passed).
-- **Required commands:**
-  ```bash
-  sudo python3 scripts/verify_ntfs_patch.py --driver ntfs3
-  sudo python3 scripts/verify_ntfs_patch.py --driver ntfs-3g
-  ```
-- **What it verifies:** Real NTFS security descriptor (`ntfssecaudit -v`), inode, mode/uid/gid/xattrs, `untouched_sha256`, and unrelated registry values remain unchanged across `O_RDWR` in-place byte patching and unmount/remount cycles. If unexpected descriptor/identity drift occurs on a driver, Windows writes must remain disabled (pull-only fallback).
+- **Status:** **PASS** — executed as root on `Katana-15-B13VFK` (2026-11-19) for both `ntfs3` and `ntfs-3g` (exit code `0`).
+- **Observed outputs:**
+  - `sudo python3 scripts/verify_ntfs_patch.py --driver ntfs3`:
+    `PASS [ntfs-loop driver=ntfs3] inode=30 (mft=30), mode=0o100640, size=12288, xattrs=['$LXGID', '$LXMOD', '$LXUID'], changed_bytes=32, untouched_sha256=7bfe02d608457cdb...`
+  - `sudo python3 scripts/verify_ntfs_patch.py --driver ntfs-3g`:
+    `PASS [ntfs-loop driver=ntfs-3g] inode=67 (mft=67), mode=0o100640, size=12288, xattrs=[], changed_bytes=32, untouched_sha256=7bfe02d608457cdb...`
+- **What it verified:** Real NTFS security descriptor (`ntfssecaudit -v`), inode, mode/uid/gid/xattrs, `untouched_sha256`, and unrelated registry values remained unchanged across `O_RDWR` in-place byte patching and unmount/remount cycles on both drivers.
 
 ### Gate B: Manual Dual-Boot Hardware Acceptance Matrix (Issue #14)
-- **Status:** Pending real dual-boot hardware execution.
+- **Status:** **PENDING USER EXECUTION** (real dual-boot hardware execution not yet run).
 - **Required hardware test matrix:**
   - [ ] At least **10** `Windows -> Ubuntu -> Windows` reboot cycles without re-pairing.
   - [ ] At least **1 re-pair in Windows** followed by switching to Ubuntu and reconnecting cleanly.
